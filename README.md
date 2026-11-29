@@ -179,8 +179,16 @@ Evaluated with complete, unpruned **`Meta-Llama-3-8B-Instruct`** (4.58 GB weight
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Intel Core i5-14600KF** (14C/20T CPU) | 4.19 tok/s | **10.58 tok/s** | **2.52×** | -54.0% J/tok | 74.2% |
 | **Threadripper PRO 5955WX** (16C/32T CPU) | 4.63 tok/s | **9.63 tok/s** | **1.60×** | -38.2% J/tok | 91.5% |
+| **AMD EPYC 7R13** (16T CPU, Mistral-7B) | 14.64 tok/s | **19.08 tok/s** | **1.30×** | -- | 79.5% (Structured) |
+| **AMD Ryzen 7 7730U** (CPU, Qwen2.5-14B) | 1.68 tok/s | **3.55 tok/s** | **2.11×** | -- | 76.9% (Structured) |
+| **AMD Radeon UMA** (Vulkan, Llama-3-8B) | 3.12 tok/s | **5.95 tok/s** | **1.91×** | -- | 80.6% (Structured) |
+| **RTX PRO 4000 Blackwell** (CUDA, Mistral-7B) | 113.33 tok/s | **140.52 tok/s** | **1.24×** | -- | 44.0% ($K=6$) |
 | **RTX 5070 Ti (Blackwell 16GB GDDR7)** | 148.48 tok/s | **178.31 tok/s** | **1.20×** | **-60.2% J/tok** | 82.3% (Code) |
 | **RTX 5070 Ti (Long Context N=3800)** | 129.77 tok/s | **233.13 tok/s** | **1.80×** | -58.7% J/tok | 100.0% |
+
+### Extended Cross-Platform & Model Support (v2.1.0)
+- **Hardware & ISA:** x86\_64 (AVX-2 / FMA / SSE4.2 + portable scalar), ARM64 (`aarch64` NEON + ARMv8 CRC32), NVIDIA CUDA (SM 7.5–12.0), Vulkan UMA, ROCm, Apple Metal, and PyTorch-free NumPy fallback (`pip install -e .`).
+- **Models & Templates:** Universal GGUF & Ollama tag resolution (`llama3`, `qwen2`/`2.5`/`3`, `qwen35`/`qwen35moe` hybrid Gated DeltaNet with safe `K=1` guard, `mistral`/`mixtral`, `gemma`/`gemma2`/`gemma3`, `phi3`/`phi4`, `deepseek2`, `command-r`) with dynamic EOG detection and automatic VRAM-to-CPU fallback (`-ngl -1`).
 
 ---
 

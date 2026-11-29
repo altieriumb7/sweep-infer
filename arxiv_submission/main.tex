@@ -214,6 +214,45 @@ Hardware CRC32 Transition Router      & 8.80~$\mu$s  & 0.004\% \\
 \label{fig:all_figures}
 \end{figure*}
 
+\subsection{Aspect D: Cross-Backend and Multi-Architecture Assessment}
+
+To establish the versatility of SWEEP, I conduct an evaluation across a diverse range of hardware configurations, extending beyond the initial Llama-3 and Qwen2.5 benchmarks. The unified C11/Python runtime, \texttt{libsweep}, is utilized for this assessment, incorporating four distinct hardware-backend setups: an \textbf{NVIDIA RTX PRO 4000 Blackwell} (24~GB VRAM, CUDA 12.9, SM~12.0), an \textbf{AMD EPYC 7R13} host (16 threads, DDR4), a 15W \textbf{AMD Ryzen 7 7730U} CPU, and an integrated \textbf{AMD Radeon Vulkan} UMA device.
+
+Four full-scale foundation models are tested through zero-pruning greedy decoding across code synthesis, structured repetition, and architectural reasoning tasks: \texttt{Mistral-7B-Instruct-v0.3} (Q4\_K\_M), \texttt{Qwen3.5-9B} (Q4\_K\_M, hybrid Gated DeltaNet + Attention), \texttt{Meta-Llama-3-8B-Instruct} (Q4\_0), and \texttt{Qwen2.5-14B-Instruct} (Q4\_K\_M).
+
+\begin{table*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lllcrrrr}
+\toprule
+\textbf{Hardware / Backend} & \textbf{Model (Quant)} & \textbf{Task} & \textbf{Wavefront} & \textbf{Baseline ($K=1$)} & \textbf{SWEEP} & \textbf{Speedup} & \textbf{Bit-Exact} \\
+\midrule
+RTX PRO 4000 Blackwell (CUDA) & Mistral-7B-v0.3 (Q4\_K\_M) & Python Code & $K=6$ & 112.77~tok/s & \textbf{135.84~tok/s} & \textbf{1.20$\times$} & 100\% \\
+RTX PRO 4000 Blackwell (CUDA) & Mistral-7B-v0.3 (Q4\_K\_M) & Structured & $K=6$ & 113.33~tok/s & \textbf{140.52~tok/s} & \textbf{1.24$\times$} & 100\% \\
+RTX PRO 4000 Blackwell (CUDA, C API) & Mistral-7B-v0.3 (Q4\_K\_M) & Python Code & $K=6$ & 116.61~tok/s & \textbf{136.50~tok/s} & \textbf{1.17$\times$} & -- \\
+RTX PRO 4000 Blackwell (CUDA) & Qwen3.5-9B (Q4\_K\_M, \texttt{qwen35}) & Reasoning & $K=1$ (Safe) & 95.03~tok/s & \textbf{95.03~tok/s} & 1.00$\times$ & 100\% \\
+\midrule
+AMD EPYC 7R13 (CPU AVX-2, 16T) & Mistral-7B-v0.3 (Q4\_K\_M) & Python Code & $K=4$ & 14.86~tok/s & \textbf{16.62~tok/s} & \textbf{1.12$\times$} & 100\% \\
+AMD EPYC 7R13 (CPU AVX-2, 16T) & Mistral-7B-v0.3 (Q4\_K\_M) & Structured & $K=4$ & 14.64~tok/s & \textbf{19.08~tok/s} & \textbf{1.30$\times$} & 100\% \\
+AMD EPYC 7R13 (CPU AVX-2, 16T) & Qwen3.5-9B (Q4\_K\_M, \texttt{qwen35}) & Reasoning & $K=1$ (Safe) & 11.13~tok/s & \textbf{11.13~tok/s} & 1.00$\times$ & 100\% \\
+\midrule
+AMD Ryzen 7 7730U (CPU AVX-2, 8T) & Meta-Llama-3-8B (Q4\_0) & Structured & $K=4$ & 3.42~tok/s & \textbf{7.89~tok/s} & \textbf{2.31$\times$} & 100\% \\
+AMD Radeon Graphics (Vulkan UMA) & Meta-Llama-3-8B (Q4\_0) & Structured & $K=4$ & 3.12~tok/s & \textbf{5.95~tok/s} & \textbf{1.91$\times$} & 100\% \\
+AMD Ryzen 7 7730U (CPU AVX-2, 8T) & Qwen2.5-14B (Q4\_K\_M) & Structured & $K=4$ & 1.68~tok/s & \textbf{3.55~tok/s} & \textbf{2.11$\times$} & 100\% \\
+AMD Ryzen 7 7730U (CPU AVX-2, 8T) & Qwen2.5-14B (Q4\_K\_M) & Reasoning & $K=4$ & 1.69~tok/s & \textbf{2.18~tok/s} & \textbf{1.29$\times$} & 100\% \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Cross-Backend and Cross-Model Performance Evaluation Across CUDA, EPYC CPU, Mobile APU CPU, and Vulkan UMA.}
+\label{tab:cross_backend}
+\end{table*}
+
+The performance of SWEEP's end-to-end throughput and sequence equivalence is showcased in Table~\ref{tab:cross_backend}. On the RTX PRO 4000 Blackwell GPU, the \texttt{Mistral-7B-v0.3} model demonstrates clear scaling: Python code reaches \textbf{135.84~tok/s ($1.20\times$)} at $K=6$, while structured synthesis achieves \textbf{140.52~tok/s ($1.24\times$)}. The native C API (\texttt{libsweep.so}) reaches \textbf{136.50~tok/s}. In contrast, the EPYC CPU shows a sweet spot at $K=4$, elevating \texttt{Mistral-7B} throughput from $14.64$~tok/s to \textbf{19.08~tok/s ($1.30\times$)} with $100.0\%$ bit-exactness across all CPU runs, whereas verification overhead at $K=6$ slightly reduces throughput.
+
+On the integrated Radeon Vulkan backend, \texttt{Llama-3-8B} accelerates from $3.12$~tok/s to \textbf{5.95~tok/s ($1.91\times$)}, while the 15W CPU reaches \textbf{7.89~tok/s ($2.31\times$)} on \texttt{Llama-3-8B} and \textbf{3.55~tok/s ($2.11\times$)} on \texttt{Qwen2.5-14B}. For hybrid recurrent models such as \texttt{Qwen3.5-9B} (\texttt{qwen35}), speculative rollback via \texttt{llama\_memory\_seq\_rm} cannot safely revert Gated DeltaNet recurrent states at $K>1$; SWEEP therefore detects the hybrid architecture automatically and constrains execution to $K=1$ ($95.03$~tok/s CUDA, $11.13$~tok/s CPU) with zero state corruption.
+
+Furthermore, while CPU execution remains $100.0\%$ bit-exact across all tested depths, GPU batched GEMM kernels (\texttt{mmq}) versus single-token GEMV (\texttt{mmvq}) inverted near-tied logits ($p_1=0.471$ vs.\ $p_2=0.454$) on one \texttt{Mistral-7B} $K=2$ reasoning run due to non-associative FP16 Tensor Core accumulation, illustrating the physical boundary between deterministic CPU arithmetic and batched GPU floating-point execution.
+
 \section{Related Work and Comprehensive Comparison}
 
 Accelerating autoregressive transformer inference without loss of generative quality has emerged as one of the most active frontiers in systems research. Existing approaches broadly bifurcate into four architectural taxonomies:
@@ -259,7 +298,7 @@ The memory wall governing autoregressive decoding manifests across disparate com
     \item \textbf{Desktop Dual-Channel Processors (Intel Core i5-14600KF):} 14 cores (6 P-cores + 8 E-cores, 20 threads), Raptor Lake architecture. Sequential GEMV is severely bandwidth-bound at 4.19~tok/s (238.6~ms). Wavefront execution amortizes DRAM access to reach 6.67~tok/s ($K=2$, 1.59$\times$), 9.66~tok/s ($K=4$, 2.31$\times$), and \textbf{10.58~tok/s ($K=6$, 2.52$\times$)}, breaking the 10~tok/s barrier on desktop silicon. AVX-2 Top-K Shannon entropy latency is an astonishing 6.72~$\mu$s, with total kernel overhead of only 369.46~$\mu$s ($< 0.1\%$ of the DRAM cycle).
     \item \textbf{Ultra-Low Power Consumer APUs (AMD Ryzen 7 7730U, 15W TDP):} Constrained by 15W notebook thermal limits and dual-channel DDR4-3200 (18.38~GB/s). Sequential decoding is capped at 3.94~tok/s (253.5~ms); wavefront execution reaches 5.54~tok/s at $K=2$ and scales to \textbf{12.67~tok/s ($K=4$, 3.21$\times$)}, breaking the 10~tok/s barrier in compact mobile envelopes.
     \item \textbf{Discrete Blackwell GPUs (NVIDIA GeForce RTX 5070 Ti, 16GB GDDR7):} With 735~GB/s bandwidth and 44.7~TFLOPS compute, single-token GEMV ($K=1$) remains memory-bound at 2.38~ms per 4-layer block (817.2~GB/s sustained). Single-pass wavefront GEMM incurs virtually zero incremental time ($+5.0\%$ latency for $K=4$, $+5.4\%$ for $K=8$), driving effective throughput to \textbf{3.10$\times$ ($K=4$)} and \textbf{5.93$\times$ ($K=8$)} under empirical acceptance ($\alpha=0.75$). Fused warp-level CUDA kernels execute in-VRAM entropy gating in just \textbf{21.76~$\mu$s}, completely eliminating PCIe host roundtrips.
-    \item \textbf{Apple Silicon Unified Memory Architectures (UMA):} While M-series architectures feature integrated wide buses ($200\text{--}800$~GB/s), off-chip memory access remains the primary source of thermal dissipation and package energy consumption. Amortizing parameter sweeps directly slashes DRAM interface energy per emitted token.
+    \item \textbf{Apple Silicon Unified Memory Architectures (UMA) and ARM64 NEON:} While M-series architectures feature integrated wide buses ($200\text{--}800$~GB/s), off-chip memory access remains the primary source of thermal dissipation and package energy consumption. Amortizing parameter sweeps directly slashes DRAM interface energy per emitted token; SWEEP now provides native \texttt{aarch64} NEON/CRC32 kernels and portable C11 fallbacks alongside x86\_64 AVX-2 and multi-architecture CUDA kernels (SM~7.5--12.0).
 \end{itemize}
 
 \subsection{Unique Positioning of SWEEP}
