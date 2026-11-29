@@ -5,134 +5,135 @@ License: MIT
 """
 
 import argparse
-import json
-import time
-import sys
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from socketserver import ThreadingMixIn
 import datetime
+import json
+import os
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
 
 from .engine import SweepEngine
 
-GLOBAL_ENGINE = None
-GLOBAL_MODEL_NAME = "llama3:latest"
+GLOBAL_ENGINE: SweepEngine = None
+GLOBAL_MODEL_NAME = "sweep-model"
+
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
+
 class SweepAPIHandler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, data: dict):
-        body = json.dumps(data).encode('utf-8')
+        body = json.dumps(data).encode("utf-8")
         self.send_response(status)
-        self.send_header('Content-Type', 'application/json')
-        self.send_header('Content-Length', str(len(body)))
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Headers', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.end_headers()
         self.wfile.write(body)
 
     def do_OPTIONS(self):
         self.send_response(204)
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Headers', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.end_headers()
 
+    def _model_tag_entry(self) -> dict:
+        info = GLOBAL_ENGINE.get_info() if GLOBAL_ENGINE else {}
+        m = info.get("model", {})
+        return {
+            "name": GLOBAL_MODEL_NAME,
+            "model": GLOBAL_MODEL_NAME,
+            "modified_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "size": m.get("file_size_bytes", 0),
+            "details": {
+                "parent_model": "",
+                "format": "gguf",
+                "family": m.get("architecture", "llama"),
+                "parameter_size": m.get("size_label", ""),
+                "quantization_level": "GGUF",
+            },
+        }
+
     def do_GET(self):
-        if self.path in ('/api/version', '/version'):
-            self._send_json(200, {"version": "0.4.0-sweep"})
-        elif self.path in ('/api/tags', '/v1/models'):
-            self._send_json(200, {
-                "models": [
-                    {
-                        "name": GLOBAL_MODEL_NAME,
-                        "model": GLOBAL_MODEL_NAME,
-                        "modified_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                        "size": 4920739840,
-                        "details": {
-                            "parent_model": "",
-                            "format": "gguf",
-                            "family": "llama",
-                            "parameter_size": "8.0B",
-                            "quantization_level": "Q4_K_M"
-                        }
-                    }
-                ]
-            })
+        if self.path in ("/api/version", "/version"):
+            self._send_json(200, {"version": "0.5.0-sweep"})
+        elif self.path in ("/api/tags", "/v1/models"):
+            entry = self._model_tag_entry()
+            if self.path == "/v1/models":
+                self._send_json(200, {"object": "list", "data": [{"id": GLOBAL_MODEL_NAME, "object": "model", "owned_by": "sweep"}]})
+            else:
+                self._send_json(200, {"models": [entry]})
         else:
-            self._send_json(200, {"status": "SWEEP Inference Engine Online"})
+            self._send_json(200, {"status": "SWEEP Inference Engine Online", "engine": GLOBAL_ENGINE.get_info() if GLOBAL_ENGINE else {}})
 
     def do_POST(self):
-        content_len = int(self.headers.get('Content-Length', 0))
-        post_data = self.rfile.read(content_len).decode('utf-8')
+        content_len = int(self.headers.get("Content-Length", 0))
+        post_data = self.rfile.read(content_len).decode("utf-8")
         try:
             req = json.loads(post_data) if post_data else {}
         except Exception:
             self._send_json(400, {"error": "Invalid JSON"})
             return
 
-        # 1. Ollama /api/generate
-        if self.path == '/api/generate':
-            prompt = req.get('prompt', '')
-            stream = req.get('stream', False)
-            max_tokens = req.get('options', {}).get('num_predict', 128)
-            self._handle_generate(prompt, stream, max_tokens)
+        if self.path == "/api/show":
+            self._send_json(200, self._model_tag_entry())
+            return
 
-        # 2. Ollama /api/chat
-        elif self.path == '/api/chat':
-            messages = req.get('messages', [])
-            stream = req.get('stream', False)
-            max_tokens = req.get('options', {}).get('num_predict', 128)
-            prompt = self._format_chat_messages(messages)
-            self._handle_chat(prompt, stream, max_tokens)
+        opts = req.get("options", {}) or {}
+        stream = bool(req.get("stream", False))
+        temperature = float(req.get("temperature", opts.get("temperature", 0.0)))
+        stop = req.get("stop") or opts.get("stop")
+        if isinstance(stop, str):
+            stop = [stop]
 
-        # 3. OpenAI /v1/chat/completions
-        elif self.path == '/v1/chat/completions':
-            messages = req.get('messages', [])
-            stream = req.get('stream', False)
-            max_tokens = req.get('max_tokens', 128)
+        if self.path == "/api/generate":
+            prompt = req.get("prompt", "")
+            max_tokens = int(opts.get("num_predict", req.get("max_tokens", 128)))
+            self._handle_generate(prompt, stream, max_tokens, temperature, stop)
+        elif self.path == "/api/chat":
+            messages = req.get("messages", [])
+            max_tokens = int(opts.get("num_predict", req.get("max_tokens", 128)))
             prompt = self._format_chat_messages(messages)
-            self._handle_openai(prompt, stream, max_tokens)
+            self._handle_chat(prompt, stream, max_tokens, temperature, stop)
+        elif self.path == "/v1/chat/completions":
+            messages = req.get("messages", [])
+            max_tokens = int(req.get("max_tokens", 128))
+            prompt = self._format_chat_messages(messages)
+            self._handle_openai(prompt, stream, max_tokens, temperature, stop)
         else:
             self._send_json(404, {"error": f"Endpoint {self.path} not found"})
 
     def _format_chat_messages(self, messages: list) -> str:
-        formatted = "<|begin_of_text|>"
-        for m in messages:
-            role = m.get('role', 'user')
-            content = m.get('content', '')
-            formatted += f"<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>"
-        formatted += "<|start_header_id|>assistant<|end_header_id|>\n\n"
-        return formatted
+        return GLOBAL_ENGINE.format_chat(messages)
 
-    def _handle_generate(self, prompt: str, stream: bool, max_tokens: int):
+    def _handle_generate(self, prompt: str, stream: bool, max_tokens: int, temperature: float, stop):
         t0 = time.time()
         if not stream:
-            tokens_text = []
-            for piece in GLOBAL_ENGINE.generate(prompt, max_tokens=max_tokens):
-                tokens_text.append(piece)
+            tokens_text = list(GLOBAL_ENGINE.generate(prompt, max_tokens=max_tokens, temperature=temperature, stop=stop))
             dt = time.time() - t0
-            full_text = "".join(tokens_text)
             self._send_json(200, {
                 "model": GLOBAL_MODEL_NAME,
                 "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "response": full_text,
+                "response": "".join(tokens_text),
                 "done": True,
                 "total_duration": int(dt * 1e9),
                 "eval_count": len(tokens_text),
-                "eval_duration": int(dt * 1e9)
+                "eval_duration": int(dt * 1e9),
             })
         else:
             self.send_response(200)
-            self.send_header('Content-Type', 'application/x-ndjson')
-            self.send_header('Access-Control-Allow-Origin', '*')
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             count = 0
-            for piece in GLOBAL_ENGINE.generate(prompt, max_tokens=max_tokens):
+            for piece in GLOBAL_ENGINE.generate(prompt, max_tokens=max_tokens, temperature=temperature, stop=stop):
                 count += 1
                 line = json.dumps({"model": GLOBAL_MODEL_NAME, "response": piece, "done": False}) + "\n"
-                self.wfile.write(line.encode('utf-8'))
+                self.wfile.write(line.encode("utf-8"))
                 self.wfile.flush()
             dt = time.time() - t0
             line = json.dumps({
@@ -140,101 +141,135 @@ class SweepAPIHandler(BaseHTTPRequestHandler):
                 "response": "",
                 "done": True,
                 "eval_count": count,
-                "eval_duration": int(dt * 1e9)
+                "eval_duration": int(dt * 1e9),
             }) + "\n"
-            self.wfile.write(line.encode('utf-8'))
+            self.wfile.write(line.encode("utf-8"))
 
-    def _handle_chat(self, prompt: str, stream: bool, max_tokens: int):
+    def _handle_chat(self, prompt: str, stream: bool, max_tokens: int, temperature: float, stop):
         t0 = time.time()
         if not stream:
-            tokens_text = []
-            for piece in GLOBAL_ENGINE.generate(prompt, max_tokens=max_tokens):
-                tokens_text.append(piece)
+            tokens_text = list(GLOBAL_ENGINE.generate(prompt, max_tokens=max_tokens, temperature=temperature, stop=stop))
             dt = time.time() - t0
-            full_text = "".join(tokens_text)
             self._send_json(200, {
                 "model": GLOBAL_MODEL_NAME,
                 "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "message": {"role": "assistant", "content": full_text},
+                "message": {"role": "assistant", "content": "".join(tokens_text)},
                 "done": True,
                 "total_duration": int(dt * 1e9),
                 "eval_count": len(tokens_text),
-                "eval_duration": int(dt * 1e9)
+                "eval_duration": int(dt * 1e9),
             })
         else:
             self.send_response(200)
-            self.send_header('Content-Type', 'application/x-ndjson')
-            self.send_header('Access-Control-Allow-Origin', '*')
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             count = 0
-            for piece in GLOBAL_ENGINE.generate(prompt, max_tokens=max_tokens):
+            for piece in GLOBAL_ENGINE.generate(prompt, max_tokens=max_tokens, temperature=temperature, stop=stop):
                 count += 1
                 line = json.dumps({"model": GLOBAL_MODEL_NAME, "message": {"role": "assistant", "content": piece}, "done": False}) + "\n"
-                self.wfile.write(line.encode('utf-8'))
+                self.wfile.write(line.encode("utf-8"))
                 self.wfile.flush()
             line = json.dumps({"model": GLOBAL_MODEL_NAME, "done": True, "eval_count": count}) + "\n"
-            self.wfile.write(line.encode('utf-8'))
+            self.wfile.write(line.encode("utf-8"))
 
-    def _handle_openai(self, prompt: str, stream: bool, max_tokens: int):
-        t0 = time.time()
-        tokens_text = []
-        for piece in GLOBAL_ENGINE.generate(prompt, max_tokens=max_tokens):
-            tokens_text.append(piece)
-        full_text = "".join(tokens_text)
-        self._send_json(200, {
-            "id": f"chatcmpl-{int(time.time())}",
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": GLOBAL_MODEL_NAME,
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": full_text},
-                "finish_reason": "stop"
-            }],
-            "usage": {
-                "prompt_tokens": 16,
-                "completion_tokens": len(tokens_text),
-                "total_tokens": 16 + len(tokens_text)
+    def _handle_openai(self, prompt: str, stream: bool, max_tokens: int, temperature: float, stop):
+        req_id = f"chatcmpl-{int(time.time())}"
+        created = int(time.time())
+        if not stream:
+            tokens_text = list(GLOBAL_ENGINE.generate(prompt, max_tokens=max_tokens, temperature=temperature, stop=stop))
+            self._send_json(200, {
+                "id": req_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": GLOBAL_MODEL_NAME,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "".join(tokens_text)},
+                    "finish_reason": "stop",
+                }],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": len(tokens_text),
+                    "total_tokens": len(tokens_text),
+                },
+            })
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            for piece in GLOBAL_ENGINE.generate(prompt, max_tokens=max_tokens, temperature=temperature, stop=stop):
+                chunk = {
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": GLOBAL_MODEL_NAME,
+                    "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                }
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+            done_chunk = {
+                "id": req_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": GLOBAL_MODEL_NAME,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
             }
-        })
+            self.wfile.write(f"data: {json.dumps(done_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+            self.wfile.flush()
 
 
-def run_server(model_path: str, host: str = "0.0.0.0", port: int = 11434, n_gpu_layers: int = 0):
+def run_server(
+    model_path: str,
+    host: str = "0.0.0.0",
+    port: int = 11434,
+    n_gpu_layers: int = 0,
+    n_threads: int = 0,
+    n_ctx: int = 2048,
+    wavefront_k: int = 4,
+    backend: str = "auto",
+):
     global GLOBAL_ENGINE, GLOBAL_MODEL_NAME
-    print("=" * 70)
-    print("  SWEEP INFERENCE SERVER (Ollama & OpenAI Drop-In Compatible)")
-    print(f"  Model Path:    {model_path}")
-    print(f"  GPU Offload:   {n_gpu_layers} layers")
-    print(f"  Server URL:    http://{host}:{port}")
-    print("=" * 70)
-
-    GLOBAL_MODEL_NAME = os.path.basename(model_path).replace(".gguf", "")
-    GLOBAL_ENGINE = SweepEngine(model_path, n_gpu_layers=n_gpu_layers)
-
+    print(f"[SWEEP] Loading model {model_path} (GPU layers: {n_gpu_layers}, backend: {backend})...")
+    GLOBAL_ENGINE = SweepEngine(
+        model_path,
+        n_gpu_layers=n_gpu_layers,
+        n_threads=n_threads,
+        n_ctx=n_ctx,
+        wavefront_k=wavefront_k,
+        backend=backend,
+    )
+    GLOBAL_MODEL_NAME = GLOBAL_ENGINE.model_display_name
+    print(f"[SWEEP] Server online at http://{host}:{port}")
     server = ThreadedHTTPServer((host, port), SweepAPIHandler)
-    print(f"\n[READY] Server listening on http://{host}:{port}")
-    print("  Compatible endpoints:")
-    print("    POST /api/generate           (Ollama API)")
-    print("    POST /api/chat               (Ollama API)")
-    print("    POST /v1/chat/completions    (OpenAI API)")
-    print("    GET  /api/tags               (Model Catalog)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down server...")
+        print("\n[SWEEP] Shutting down server...")
         GLOBAL_ENGINE.close()
         server.server_close()
 
 
-def main():
-    parser = argparse.ArgumentParser(description="SWEEP Ollama/OpenAI Compatible Server")
-    parser.add_argument("--model", type=str, required=True, help="Path to GGUF model")
-    parser.add_argument("--host", type=str, default="0.0.0.0", help="Host binding")
-    parser.add_argument("--port", type=int, default=11434, help="Port (11434 for Ollama drop-in)")
-    parser.add_argument("--gpu-layers", "-ngl", type=int, default=0, help="Number of GPU layers (0 for CPU, 99 for full GPU)")
-    args = parser.parse_args()
-
-    run_server(args.model, host=args.host, port=args.port, n_gpu_layers=args.gpu_layers)
-
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="SWEEP Ollama & OpenAI Drop-In API Server")
+    parser.add_argument("--model", "-m", type=str, required=True, help="GGUF path or Ollama model tag")
+    parser.add_argument("--host", type=str, default="0.0.0.0")
+    parser.add_argument("--port", "-p", type=int, default=11434)
+    parser.add_argument("--gpu-layers", "-ngl", type=int, default=0)
+    parser.add_argument("--threads", "-t", type=int, default=0)
+    parser.add_argument("--ctx", "-c", type=int, default=2048)
+    parser.add_argument("--wavefront-k", "-k", type=int, default=4)
+    parser.add_argument("--backend", type=str, default="auto")
+    args = parser.parse_args()
+    run_server(
+        args.model,
+        host=args.host,
+        port=args.port,
+        n_gpu_layers=args.gpu_layers,
+        n_threads=args.threads,
+        n_ctx=args.ctx,
+        wavefront_k=args.wavefront_k,
+        backend=args.backend,
+    )

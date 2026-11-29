@@ -14,6 +14,7 @@ build/
 *.obj
 *.dll
 *.so
+*.dylib
 *.pt
 *.bin
 *.gguf

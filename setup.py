@@ -2,8 +2,8 @@ from setuptools import setup, find_packages
 
 setup(
     name="sweep-infer",
-    version="2.0.0",
-    description="SWEEP: Single-pass Wavefront Entropy-gated Execution Pipeline for 7B/8B LLMs",
+    version="2.1.0",
+    description="SWEEP: Universal Single-pass Wavefront Entropy-gated Execution Pipeline for LLMs",
     author="Umberto Altieri",
     author_email="altieriumb7@gmail.com",
     license="MIT",

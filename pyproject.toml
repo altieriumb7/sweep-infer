@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sweep-infer"
-version = "2.0.0"
-description = "SWEEP: Single-pass Wavefront Entropy-gated Execution Pipeline for 7B/8B Large Language Models"
+version = "2.1.0"
+description = "SWEEP: Universal Single-pass Wavefront Entropy-gated Execution Pipeline for LLMs"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [
     { name = "Umberto Altieri", email = "altieriumb7@gmail.com" }
 ]
-keywords = ["llm", "inference", "speculative-decoding", "memory-wall", "blackwell", "avx2", "llama", "ollama"]
+keywords = ["llm", "inference", "speculative-decoding", "memory-wall", "cuda", "vulkan", "rocm", "arm64", "avx2", "llama", "qwen", "gemma", "mistral", "ollama"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
