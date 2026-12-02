@@ -116,12 +116,20 @@ def _set_model_gpu_layers_abi_safe(mparams: ModelParamsBuf, ngl: int) -> None:
 
 
 def _set_ctx_params_abi_safe(
-    cparams: CtxBuf, n_ctx: int, n_threads: int, n_batch: int = 512, n_gpu_layers: int = 0
+    cparams: CtxBuf,
+    n_ctx: int,
+    n_threads: int,
+    n_batch: int = 512,
+    n_gpu_layers: int = 0,
+    n_rs_seq: int = 0,
 ) -> None:
     ints = cparams.ints
     ints[0] = int(n_ctx)
     if ints[1] in (512, 1024, 2048):
         ints[1] = int(min(n_batch, n_ctx))
+    # Modern llama.cpp exposes n_rs_seq at ints[4] (0 by default)
+    if n_rs_seq > 0 and ints[3] == 1 and ints[4] == 0:
+        ints[4] = int(n_rs_seq)
     # Locate paired (n_threads, n_threads_batch) defaults
     for i in range(4, 20):
         if 0 < ints[i] <= 256 and ints[i] == ints[i + 1]:
@@ -257,6 +265,9 @@ class SweepEngine:
         if hasattr(ll, "llama_kv_cache_seq_rm"):
             ll.llama_kv_cache_seq_rm.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
             ll.llama_kv_cache_seq_rm.restype = ctypes.c_bool
+        if hasattr(ll, "llama_n_rs_seq"):
+            ll.llama_n_rs_seq.argtypes = [ctypes.c_void_p]
+            ll.llama_n_rs_seq.restype = ctypes.c_uint32
 
         ll.llama_tokenize.argtypes = [
             ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32,
@@ -385,14 +396,16 @@ class SweepEngine:
             if len(prompt_tokens) >= self.n_ctx - 4:
                 prompt_tokens = prompt_tokens[-(self.n_ctx - 8):]
 
+            has_rs_api = hasattr(self.libllama, "llama_n_rs_seq")
+            req_rs_seq = max(self.wavefront_k, 8) if (self.is_hybrid_recurrent and self.wavefront_k > 1 and has_rs_api) else 0
             batch_size = 512 if self.n_gpu_layers > 0 else 2048
             cparams = self.libllama.llama_context_default_params()
-            _set_ctx_params_abi_safe(cparams, self.n_ctx, self.n_threads, batch_size, self.n_gpu_layers)
+            _set_ctx_params_abi_safe(cparams, self.n_ctx, self.n_threads, batch_size, self.n_gpu_layers, req_rs_seq)
 
             ctx = self.libllama.llama_init_from_model(self.model, cparams)
             if not ctx and self.n_gpu_layers > 0:
                 # Retry with smaller batch / CPU offload fallback if VRAM was exhausted
-                _set_ctx_params_abi_safe(cparams, self.n_ctx, self.n_threads, 256, 0)
+                _set_ctx_params_abi_safe(cparams, self.n_ctx, self.n_threads, 256, 0, req_rs_seq)
                 ctx = self.libllama.llama_init_from_model(self.model, cparams)
             if not ctx and self._auto_gpu and self.n_gpu_layers > 0:
                 self.libllama.llama_model_free(self.model)
@@ -402,7 +415,7 @@ class SweepEngine:
                 self.model = self.libllama.llama_model_load_from_file(self.model_path.encode("utf-8"), mparams)
                 if self.model:
                     cparams = self.libllama.llama_context_default_params()
-                    _set_ctx_params_abi_safe(cparams, self.n_ctx, self.n_threads, 2048, 0)
+                    _set_ctx_params_abi_safe(cparams, self.n_ctx, self.n_threads, 2048, 0, req_rs_seq)
                     ctx = self.libllama.llama_init_from_model(self.model, cparams)
             if not ctx:
                 raise RuntimeError("Failed to initialize llama_context.")
@@ -410,7 +423,10 @@ class SweepEngine:
             router = WavefrontRouter(prompt_tokens)
             utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
             rng = np.random.default_rng(seed) if temperature > 0.0 else None
-            can_speculate = not self.is_hybrid_recurrent
+            if self.is_hybrid_recurrent:
+                can_speculate = bool(has_rs_api and self.libllama.llama_n_rs_seq(ctx) > 0)
+            else:
+                can_speculate = True
 
             stop_list = list(self.stop_strings)
             if stop:

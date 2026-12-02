@@ -53,8 +53,6 @@ def bench_python_engine(model_spec: str, backend: str, ngl: int, threads: int, k
             prompt = eng.format_chat([{"role": "user", "content": prompt_body}]) if task_name != "structured_repeat" else prompt_body
             baseline_text = None
             for k in k_values:
-                if info["model"].get("is_hybrid_recurrent") and k > 1:
-                    continue
                 eng.wavefront_k = k
                 t0 = time.perf_counter()
                 out = "".join(eng.generate(prompt, max_tokens=max_tokens, temperature=0.0))

@@ -244,10 +244,13 @@ def test_abi_safe_param_patching():
     cp = CtxBuf()
     cp.ints[0] = 512
     cp.ints[1] = 2048
+    cp.ints[3] = 1
+    cp.ints[4] = 0
     cp.ints[7] = 4
     cp.ints[8] = 4
-    _set_ctx_params_abi_safe(cp, 4096, 12)
+    _set_ctx_params_abi_safe(cp, 4096, 12, n_rs_seq=8)
     assert cp.ints[0] == 4096
+    assert cp.ints[4] == 8
     assert cp.ints[7] == 12 and cp.ints[8] == 12
 
 

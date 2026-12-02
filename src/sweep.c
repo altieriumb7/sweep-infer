@@ -99,6 +99,7 @@ typedef struct {
     int32_t (*llama_tokenize)(llama_vocab_p, const char*, int32_t, int32_t*, int32_t, bool, bool);
     int32_t (*llama_token_to_piece)(llama_vocab_p, int32_t, char*, int32_t, int32_t, bool);
     int32_t (*llama_model_meta_val_str)(llama_model_p, const char*, char*, size_t);
+    uint32_t (*llama_n_rs_seq)(llama_context_p);
 } llama_api_t;
 
 struct sweep_engine {
@@ -191,6 +192,7 @@ static bool load_llama_runtime(llama_api_t* api) {
     LOAD_SYM(llama_tokenize);
     LOAD_SYM(llama_token_to_piece);
     LOAD_SYM(llama_model_meta_val_str);
+    LOAD_SYM(llama_n_rs_seq);
     #undef LOAD_SYM
 
     if (!api->llama_model_load_from_file || !api->llama_init_from_model ||
@@ -217,7 +219,7 @@ static void set_model_n_gpu_layers(llama_params_buf_t* mp, int32_t ngl) {
     }
 }
 
-static void set_ctx_params(llama_params_buf_t* cp, int32_t n_ctx, int32_t n_threads) {
+static void set_ctx_params(llama_params_buf_t* cp, int32_t n_ctx, int32_t n_threads, int32_t n_rs_seq) {
     int32_t* ints = (int32_t*)cp->data;
     /* Locate n_ctx (default 512) and n_batch (default 2048) */
     if (ints[0] == 512 && ints[1] == 2048) {
@@ -225,6 +227,9 @@ static void set_ctx_params(llama_params_buf_t* cp, int32_t n_ctx, int32_t n_thre
         ints[1] = 2048;
     } else {
         ints[0] = n_ctx;
+    }
+    if (n_rs_seq > 0 && ints[3] == 1 && ints[4] == 0) {
+        ints[4] = n_rs_seq;
     }
     /* Locate paired (n_threads, n_threads_batch) */
     for (int i = 4; i < 16; ++i) {
@@ -388,8 +393,13 @@ SWEEP_API int32_t sweep_generate(
     }
     if (n_prompt <= 0) { free(prompt_toks); return -3; }
 
+    int32_t max_k = engine->config.wavefront_k;
+    if (max_k < 1) max_k = 1;
+    if (max_k > 8) max_k = 8;
+
+    int32_t req_rs_seq = (engine->is_hybrid_recurrent && max_k > 1 && engine->api.llama_n_rs_seq) ? (max_k > 8 ? max_k : 8) : 0;
     llama_params_buf_t cp = engine->api.llama_context_default_params();
-    set_ctx_params(&cp, engine->config.n_ctx, engine->config.n_threads);
+    set_ctx_params(&cp, engine->config.n_ctx, engine->config.n_threads, req_rs_seq);
     llama_context_p ctx = engine->api.llama_init_from_model(engine->model, cp);
     if (!ctx) { free(prompt_toks); return -4; }
 
@@ -430,15 +440,14 @@ SWEEP_API int32_t sweep_generate(
     int32_t curr_pos = n_prompt;
     int32_t generated = 0;
     int32_t sweeps = 0, proposed = 0, accepted = 0;
-    int32_t max_k = engine->config.wavefront_k;
-    if (max_k < 1) max_k = 1;
-    if (max_k > 8) max_k = 8;
 
     llama_batch_t batch = engine->api.llama_batch_init(max_k + 2, 0, 1);
     char piece_buf[256];
     int32_t draft_buf[8];
     bool stop_requested = false;
-    bool can_speculate = !engine->is_hybrid_recurrent;
+    bool can_speculate = engine->is_hybrid_recurrent
+        ? (engine->api.llama_n_rs_seq && engine->api.llama_n_rs_seq(ctx) > 0)
+        : true;
 
     while (generated < max_new_tokens && curr_pos < engine->config.n_ctx && !stop_requested) {
         if (is_eog_token(engine, next_tok)) break;

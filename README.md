@@ -183,12 +183,14 @@ Evaluated with complete, unpruned **`Meta-Llama-3-8B-Instruct`** (4.58 GB weight
 | **AMD Ryzen 7 7730U** (CPU, Qwen2.5-14B) | 1.68 tok/s | **3.55 tok/s** | **2.11×** | -- | 76.9% (Structured) |
 | **AMD Radeon UMA** (Vulkan, Llama-3-8B) | 3.12 tok/s | **5.95 tok/s** | **1.91×** | -- | 80.6% (Structured) |
 | **RTX PRO 4000 Blackwell** (CUDA, Mistral-7B) | 113.33 tok/s | **140.52 tok/s** | **1.24×** | -- | 44.0% ($K=6$) |
+| **RTX 5060 Ti 16GB** (CUDA `rs_replay`, Qwen3.5-9B) | 72.02 tok/s | **237.60 tok/s** | **3.30×** | -- | 76.7% ($K=6$) |
+| **AMD EPYC 7B12** (CPU `rs_replay`, Qwen3.5-9B) | 5.09 tok/s | **14.97 tok/s** | **2.94×** | -- | 76.3% ($K=6$) |
 | **RTX 5070 Ti (Blackwell 16GB GDDR7)** | 148.48 tok/s | **178.31 tok/s** | **1.20×** | **-60.2% J/tok** | 82.3% (Code) |
 | **RTX 5070 Ti (Long Context N=3800)** | 129.77 tok/s | **233.13 tok/s** | **1.80×** | -58.7% J/tok | 100.0% |
 
 ### Extended Cross-Platform & Model Support (v2.1.0)
 - **Hardware & ISA:** x86\_64 (AVX-2 / FMA / SSE4.2 + portable scalar), ARM64 (`aarch64` NEON + ARMv8 CRC32), NVIDIA CUDA (SM 7.5–12.0), Vulkan UMA, ROCm, Apple Metal, and PyTorch-free NumPy fallback (`pip install -e .`).
-- **Models & Templates:** Universal GGUF & Ollama tag resolution (`llama3`, `qwen2`/`2.5`/`3`, `qwen35`/`qwen35moe` hybrid Gated DeltaNet with safe `K=1` guard, `mistral`/`mixtral`, `gemma`/`gemma2`/`gemma3`, `phi3`/`phi4`, `deepseek2`, `command-r`) with dynamic EOG detection and automatic VRAM-to-CPU fallback (`-ngl -1`).
+- **Models & Templates:** Universal GGUF & Ollama tag resolution (`llama3`, `qwen2`/`2.5`/`3`, `qwen35`/`qwen35moe` hybrid Gated DeltaNet with `n_rs_seq`/`rs_replay` recurrent rollback and `K=1` legacy fallback, `mistral`/`mixtral`, `gemma`/`gemma2`/`gemma3`, `phi3`/`phi4`, `deepseek2`, `command-r`) with dynamic EOG detection and automatic VRAM-to-CPU fallback (`-ngl -1`).
 
 ---
 
