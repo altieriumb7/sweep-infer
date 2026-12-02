@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(sweep VERSION 2.1.0 LANGUAGES C CXX)
+project(sweep VERSION 2.2.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
@@ -48,6 +48,7 @@ set(SWEEP_KERNEL_SOURCES
 
 set(SWEEP_SOURCES
     src/sweep.c
+    src/sweep_router.c
     ${SWEEP_KERNEL_SOURCES}
 )
 

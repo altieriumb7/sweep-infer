@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "sweep-infer"
-version = "2.1.0"
+version = "2.2.0"
 description = "SWEEP: Universal Single-pass Wavefront Entropy-gated Execution Pipeline for LLMs"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Umberto Altieri", email = "altieriumb7@gmail.com" }
 ]
@@ -17,7 +18,6 @@ classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: C",
     "Programming Language :: C++",
@@ -27,6 +27,12 @@ dependencies = [
     "numpy>=1.20.0"
 ]
 
+[project.urls]
+Homepage = "https://github.com/altieriumb7/sweep-infer"
+Repository = "https://github.com/altieriumb7/sweep-infer"
+Issues = "https://github.com/altieriumb7/sweep-infer/issues"
+Paper = "https://doi.org/10.5281/zenodo.23808615"
+
 [project.optional-dependencies]
 full = [
     "torch>=2.0.0",
@@ -34,12 +40,28 @@ full = [
     "transformers>=4.40.0"
 ]
 dev = [
-    "pytest>=7.0.0"
+    "pytest>=7.0.0",
+    "build>=1.0.0",
+    "twine>=5.0.0"
 ]
 
 [project.scripts]
 sweep = "sweep.cli:main"
 sweep-server = "sweep.server:main"
 
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 include = ["sweep*", "synaptic_fold*"]
+exclude = ["synaptic_fold.scratch*", "archive*", "tests*"]
+
+[tool.setuptools.package-data]
+"synaptic_fold.kernels" = ["*.c", "*.h", "*.cu", "*.asm"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["scratch/*", "*.dll", "*.so", "*.obj"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

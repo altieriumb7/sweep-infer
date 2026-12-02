@@ -1,0 +1,12 @@
+include README.md
+include LICENSE
+include CMakeLists.txt
+include pyproject.toml
+include Dockerfile
+recursive-include include *.h
+recursive-include src *.c *.h
+recursive-include synaptic_fold/kernels *.c *.h *.cu *.asm *.py
+recursive-include tests *.py
+prune synaptic_fold/scratch
+prune archive
+global-exclude __pycache__ *.py[cod] *.obj *.dll *.so *.so.* *.dylib *.lib *.exp *.pdb *.gguf *.bin *.pt *.synapse

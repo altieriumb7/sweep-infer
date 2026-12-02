@@ -22,7 +22,10 @@
    - On an **NVIDIA GeForce RTX 5070 Ti** (Blackwell SM 12.0), classical draft-model speculative decoding (Llama-1B drafting for Llama-8B) yields **$0\%$ speedup** due to draft model forward-pass overhead ($4.4\text{ ms}$).
    - SWEEP computes candidate entropy in **$12.94\ \mu\text{s}$** via a multi-SM fused CUDA kernel, achieving up to **$178\text{--}256\text{ tok/s}$** on code and long contexts while **reducing energy consumption by $60.2\%$** ($1.707\text{ J/tok} \to 0.679\text{ J/tok}$) and lowering GPU temperatures by over $6^\circ\text{C}$.
 3. **Zero-Penalty Rollback & Semantic Invariance:**
-   - Employs dynamic Shannon entropy gating ($H < 0.55$, margin $\ge 0.60$) and zero-overhead memory eviction (`llama_memory_seq_rm`). Execution throughput never drops below baseline on hard reasoning tasks.
+   - Employs dynamic Shannon entropy gating ($H < 0.55$, margin $\ge 0.60$), lossless speculative acceptance-resampling at `temperature > 0`, and zero-overhead memory eviction (`llama_memory_seq_rm`).
+4. **Code-Aware C11 Router, Multi-Turn KV Prefix Reuse & Tool Schemas (v2.2.0):**
+   - Portable C11 (`src/sweep_router.c`) and Python router combining separated prompt/generated suffix indices ($L \le 16$) with $L=2$ whitespace guarding, one-time BPE $(4d-1)$ AST-lite indentation probing, live compound-symbol completion, and OpenAI `tools`/`response_format` JSON schema seeding.
+   - Longest-common-prefix KV cache reuse across conversation turns cuts Turn 2+3 latency on `Meta-Llama-3-8B` by **1.32×** (`84.0%–86.6%` prompt tokens cached), while an online EMA controller (`AdaptiveKController`) dynamically scales wavefront horizon `K`.
 
 ---
 
@@ -30,36 +33,33 @@
 
 ```
                       ┌───────────────────────────────────────────────┐
-                      │    Full 7B / 8B Model Weights (VRAM / DRAM)   │
+                      │    Full 7B / 8B+ Model Weights (VRAM / DRAM)  │
                       └──────────────────────┬────────────────────────┘
                                              │  Single Memory Sweep
                                              ▼
-  Tokens History ──► [AVX-2 / CUDA Kernel] ──► [Entropy Gating]
-                            │                     │
-                     (< 13 µs Overhead)           ▼ (Gate Open)
-                            │              [Wavefront GEMM (K=2..6)]
-                            │                     │
-                            └──────────────► [Atomic KV Verify]
-                                             ├── Match    ──► Accept K Tokens (+20% to +150% Throughput)
-                                             └── Mismatch ──► Zero-Penalty Rollback (100% Invariant)
+  Tokens + Schema ─► [C11 / AVX-2 / CUDA] ──► [Entropy + EMA-K Gate]
+                            │                        │
+                     (< 13 µs Overhead)              ▼ (Gate Open)
+                            │              [Wavefront GEMM (K=2..8)]
+                            │                        │
+                            └──────────────► [Atomic KV Verify / T>0 Sample]
+                                             ├── Match    ──► Accept K Tokens (+32% to +252% Throughput)
+                                             └── Mismatch ──► Zero-Penalty Rollback (Exact Target Dist.)
 ```
-
----
-
 
 ---
 
 ## ⚡ 1-Minute Live Demo (Side-by-Side Verification)
 
-Witness the memory wall breakthrough live in your terminal. Compares standard autoregressive greedy decoding side-by-side with SWEEP:
+Compare sequential autoregressive decoding (`K=1`) side-by-side against SWEEP (`K=6`) in your terminal:
 
 ```bash
 # Clone the repository
 git clone https://github.com/altieriumb7/sweep-infer.git
 cd sweep-infer
 
-# Run the live side-by-side visual showcase
-python scripts/demo_side_by_side.py
+# Live run on any local GGUF or Ollama model tag (pass --simulate for offline demo)
+python scripts/demo_side_by_side.py --model llama3:latest
 ```
 
 ---
@@ -81,16 +81,19 @@ SWEEP is **not tied to a specific model checkpoint**—it is a **fundamental, ze
 SWEEP provides a built-in HTTP server that exposes the **exact REST endpoints of Ollama and OpenAI**. Any enterprise tool, web UI (such as OpenWebUI), or application written for Ollama can point directly to SWEEP with zero code changes:
 
 ```bash
-# Launch the drop-in server on default Ollama port 11434:
+# Launch via unified CLI or standalone console entry point on Ollama port 11434:
+sweep serve --model ./models/Meta-Llama-3-8B-Instruct.Q4_K_M.gguf --port 11434 --gpu-layers 99
+# Equivalent standalone server binary:
 sweep-server --model ./models/Meta-Llama-3-8B-Instruct.Q4_K_M.gguf --port 11434 --gpu-layers 99
 ```
 
-### Compatible Endpoints:
-- `POST /api/generate` (Ollama generation format with streaming support)
-- `POST /api/chat` (Ollama multi-turn conversational format)
-- `POST /v1/chat/completions` (OpenAI format for LangChain, LlamaIndex, LiteLLM)
-- `GET  /api/tags` (Local model discovery)
-- `GET  /api/version` (Ollama version compatibility check)
+### Compatible Endpoints & Features:
+- `POST /api/generate` (Ollama generation format with streaming and `system` support)
+- `POST /api/chat` (Ollama multi-turn conversational format with JSON schema seeding)
+- `POST /v1/chat/completions` (OpenAI format supporting `tools`, `response_format` schema seeding, `code_context`, `temperature > 0` lossless sampling, `prompt_tokens_details.cached_tokens`, and `stream_options.include_usage`)
+- `GET  /api/tags` / `GET /v1/models` / `GET /api/version`
+
+See [community/llamacpp_wavefront_patch/README.md](community/llamacpp_wavefront_patch/README.md) for the standalone C11/C++ `llama.cpp` upstream integration kit.
 
 ---
 
@@ -138,16 +141,19 @@ This produces `libsweep.so` on Linux/Jetson and `sweep.dll` on Windows.
 
 ## Quickstart (Python API & CLI)
 
-### 1. Installation
+### 1. Installation & Docker
 ```bash
 git clone https://github.com/altieriumb7/sweep-infer.git
 cd sweep-infer
 pip install -e .
+
+# Optional portable container build:
+docker build -t sweep-infer .
 ```
 
 ### 2. Interactive Terminal Chat
 ```bash
-sweep chat --model ./models/Meta-Llama-3-8B-Instruct.Q4_K_M.gguf --gpu-layers 99
+sweep chat --model ./models/Meta-Llama-3-8B-Instruct.Q4_K_M.gguf --gpu-layers 99 --wavefront-k 6
 ```
 
 ### 3. Python API Integration
@@ -155,17 +161,19 @@ sweep chat --model ./models/Meta-Llama-3-8B-Instruct.Q4_K_M.gguf --gpu-layers 99
 from sweep import SweepEngine
 
 engine = SweepEngine(
-    model_path="models/Meta-Llama-3-8B-Instruct.Q4_K_M.gguf",
-    n_gpu_layers=99, # Full GPU acceleration
-    wavefront_k=2
+    model_path="llama3:latest",
+    n_gpu_layers=0,
+    wavefront_k=6,
 )
 
-prompt = "Explain quantum entanglement in two concise sentences:"
-print("SWEEP > ", end="")
-for token_piece in engine.generate(prompt, max_tokens=64):
-    print(token_piece, end="", flush=True)
-print()
-
+for piece in engine.generate(
+    "Implement LRUCache(capacity) using OrderedDict:",
+    max_tokens=96,
+    temperature=0.6,
+    seed=42,
+):
+    print(piece, end="", flush=True)
+print("\nStats:", engine.get_stats())
 engine.close()
 ```
 
@@ -173,12 +181,12 @@ engine.close()
 
 ## Benchmark Comparison Across Platforms
 
-Evaluated with complete, unpruned **`Meta-Llama-3-8B-Instruct`** (4.58 GB weights):
+### Core Cross-Hardware Throughput (7B / 8B / 9B / 14B)
 
 | Hardware Platform | Baseline Speed | SWEEP Speed | Speedup | Energy Reduction | Acceptance ($\alpha$) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Intel Core i5-14600KF** (14C/20T CPU) | 4.19 tok/s | **10.58 tok/s** | **2.52×** | -54.0% J/tok | 74.2% |
-| **Threadripper PRO 5955WX** (16C/32T CPU) | 4.63 tok/s | **9.63 tok/s** | **1.60×** | -38.2% J/tok | 91.5% |
+| **Intel Core i5-14600KF** (14C/20T CPU, Llama-3-8B) | 4.19 tok/s | **10.58 tok/s** | **2.52×** | -54.0% J/tok | 74.2% |
+| **Threadripper PRO 5955WX** (16C/32T CPU, Llama-3-8B) | 4.63 tok/s | **9.63 tok/s** | **1.60×** | -38.2% J/tok | 91.5% |
 | **AMD EPYC 7R13** (16T CPU, Mistral-7B) | 14.64 tok/s | **19.08 tok/s** | **1.30×** | -- | 79.5% (Structured) |
 | **AMD Ryzen 7 7730U** (CPU, Qwen2.5-14B) | 1.68 tok/s | **3.55 tok/s** | **2.11×** | -- | 76.9% (Structured) |
 | **AMD Radeon UMA** (Vulkan, Llama-3-8B) | 3.12 tok/s | **5.95 tok/s** | **1.91×** | -- | 80.6% (Structured) |
@@ -188,9 +196,27 @@ Evaluated with complete, unpruned **`Meta-Llama-3-8B-Instruct`** (4.58 GB weight
 | **RTX 5070 Ti (Blackwell 16GB GDDR7)** | 148.48 tok/s | **178.31 tok/s** | **1.20×** | **-60.2% J/tok** | 82.3% (Code) |
 | **RTX 5070 Ti (Long Context N=3800)** | 129.77 tok/s | **233.13 tok/s** | **1.80×** | -58.7% J/tok | 100.0% |
 
-### Extended Cross-Platform & Model Support (v2.1.0)
-- **Hardware & ISA:** x86\_64 (AVX-2 / FMA / SSE4.2 + portable scalar), ARM64 (`aarch64` NEON + ARMv8 CRC32), NVIDIA CUDA (SM 7.5–12.0), Vulkan UMA, ROCm, Apple Metal, and PyTorch-free NumPy fallback (`pip install -e .`).
-- **Models & Templates:** Universal GGUF & Ollama tag resolution (`llama3`, `qwen2`/`2.5`/`3`, `qwen35`/`qwen35moe` hybrid Gated DeltaNet with `n_rs_seq`/`rs_replay` recurrent rollback and `K=1` legacy fallback, `mistral`/`mixtral`, `gemma`/`gemma2`/`gemma3`, `phi3`/`phi4`, `deepseek2`, `command-r`) with dynamic EOG detection and automatic VRAM-to-CPU fallback (`-ngl -1`).
+### v2.2 Code-Aware Routing, Tool Schemas, $T > 0$ Sampling & Multi-Turn KV Reuse (`>= 8B`)
+
+Reproducible results from [`benchmarks/v2_2_results.json`](benchmarks/v2_2_results.json), [`benchmarks/code_patterns_results.json`](benchmarks/code_patterns_results.json), and the C11 library (`sweep.dll` / `libsweep.so`):
+
+| Model & Hardware | Workload & Setting | Baseline ($K=1$) | SWEEP ($K=6$) | Speedup | Accepted / Proposed | Equivalence |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Qwen3.5-9B** (RTX 5060 Ti CUDA) | Python `LRUCache` ($T=0.0$) | 72.70 tok/s | **104.06 tok/s** | **1.43×** | 102 / 204 | 100% Bit-Exact |
+| **Qwen3.5-9B** (RTX 5060 Ti CUDA) | Unseen Prefix Trie ($T=0.0$) | 72.76 tok/s | **102.02 tok/s** | **1.40×** | 98 / 192 | 100% Bit-Exact |
+| **Qwen3.5-9B** (RTX 5060 Ti CUDA) | Structured Repeat ($T=0.0$) | 72.76 tok/s | **256.30 tok/s** | **3.52×** | 177 / 214 | 100% Bit-Exact |
+| **Qwen3.5-9B** (AMD EPYC 7B12 16T) | Python `LRUCache` ($K=4, T=0.0$) | 4.97 tok/s | **7.51 tok/s** | **1.51×** | 49 / 83 | 100% Bit-Exact |
+| **Meta-Llama-3-8B** (C11 `sweep_router.c`, CPU 8T) | Python `LRUCache` ($T=0.0$) | 2.91 tok/s | **3.91 tok/s** | **1.34×** | 34 / 60 | 100% Bit-Exact |
+| **Meta-Llama-3-8B** (CPU 8T) | Python `PrefixTrie` ($T=0.0$) | 2.83 tok/s | **3.75 tok/s** | **1.32×** | 28 / 52 | 100% Bit-Exact |
+| **Meta-Llama-3-8B** (CPU 8T) | Python `LRUCache` (**$T=0.6$**) | 2.90 tok/s | **3.89 tok/s** | **1.34×** | 32 / 60 | Lossless Marginals |
+| **Meta-Llama-3-8B** (CPU 8T) | JSON Tool Schema (**$T=0.6$**) | 2.81 tok/s | **3.73 tok/s** | **1.33×** | 29 / 50 | Lossless Marginals |
+| **Meta-Llama-3-8B** (CPU 8T, Multi-Turn) | Turn 2+3 KV Prefix Reuse | 44.92 s (cold) | **33.95 s (warm)** | **1.32×** | 84.0% / 86.6% reused | Exact KV State |
+| **Qwen2.5-14B** (CPU 8T) | Python `LRUCache` ($T=0.0$) | 0.81 tok/s | **1.09 tok/s** | **1.34×** | 20 / 31 | 100% Bit-Exact |
+| **Qwen2.5-14B** (CPU 8T) | JSON Tool Schema ($T=0.0$) | 0.72 tok/s | **0.97 tok/s** | **1.35×** | 24 / 35 | 100% Bit-Exact |
+
+### Extended Cross-Platform & Model Support (v2.2.0)
+- **Hardware & ISA:** x86\_64 (AVX-2 / FMA / SSE4.2 + portable scalar), ARM64 (`aarch64` NEON + ARMv8 CRC32), NVIDIA CUDA (SM 7.5–12.0), Vulkan UMA, ROCm, Apple Metal, C11 standalone router (`src/sweep_router.c`), and PyTorch-free NumPy fallback (`pip install -e .`).
+- **Models & Templates:** Universal GGUF & Ollama tag resolution (`llama3`, `qwen2`/`2.5`/`3`, `qwen35`/`qwen35moe` hybrid Gated DeltaNet with `n_rs_seq`/`rs_replay` recurrent rollback and `K=1` legacy fallback, `mistral`/`mixtral`, `gemma`/`gemma2`/`gemma3`, `phi3`/`phi4`, `deepseek2`, `command-r`) with dynamic EOG detection, KV prefix reuse, and automatic VRAM-to-CPU fallback (`-ngl -1`).
 
 ---
 

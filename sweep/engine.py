@@ -25,6 +25,49 @@ from .models import (
     read_gguf_metadata,
     resolve_model_path,
 )
+from .patterns import AdaptiveKController, AdaptiveWavefrontRouter, CodePatternBank
+
+
+def speculative_sample_step(
+    p_target: np.ndarray,
+    draft_tok: Optional[int],
+    rng: np.random.Generator,
+) -> Tuple[int, bool]:
+    """
+    Lossless speculative verification for temperature > 0 with point-mass draft distribution q(x) = 1[x == draft_tok].
+
+    Mathematical guarantee:
+      - If draft_tok is None: samples x ~ p_target.
+      - If draft_tok is given: accepts draft_tok with probability p_target[draft_tok];
+        otherwise rejects and resamples from residual p_res(x) = p_target(x) / (1 - p_target[draft_tok]) for x != draft_tok.
+      - Marginal emitted probability of every token x equals p_target(x) identically.
+    """
+    if draft_tok is None:
+        cdf = np.cumsum(p_target, dtype=np.float64)
+        tot = float(cdf[-1])
+        u = float(rng.random()) * tot
+        idx = int(np.searchsorted(cdf, u, side="right"))
+        return min(idx, len(p_target) - 1), False
+
+    dt = int(draft_tok)
+    p_acc = float(p_target[dt])
+    if float(rng.random()) < p_acc:
+        return dt, True
+
+    total = float(np.sum(p_target, dtype=np.float64))
+    rem_mass = total - p_acc
+    if rem_mass <= 1e-12:
+        return dt, True
+
+    p_res = np.array(p_target, dtype=np.float64, copy=True)
+    p_res[dt] = 0.0
+    cdf = np.cumsum(p_res, dtype=np.float64)
+    u = float(rng.random()) * float(cdf[-1])
+    idx = int(np.searchsorted(cdf, u, side="right"))
+    idx = min(idx, len(p_res) - 1)
+    if idx == dt:
+        idx = int(np.argmax(p_res))
+    return idx, False
 
 
 class ModelParamsBuf(ctypes.Structure):
@@ -162,6 +205,8 @@ class SweepEngine:
         entropy_threshold: float = 0.55,
         margin_threshold: float = 0.60,
         backend: str = "auto",
+        reuse_kv: bool = True,
+        adaptive_k: bool = True,
     ):
         resolved_path, resolved_meta = resolve_model_path(model_path)
         if not os.path.isfile(resolved_path):
@@ -196,6 +241,11 @@ class SweepEngine:
 
         self._lock = threading.Lock()
         self._last_stats: Dict[str, Any] = {}
+        self.reuse_kv = bool(reuse_kv)
+        self.adaptive_k = bool(adaptive_k)
+        self._ctx: Optional[ctypes.c_void_p] = None
+        self._ctx_rs_seq: int = 0
+        self._cached_tokens: List[int] = []
         self._init_c_bindings()
 
         mparams = self.libllama.llama_model_default_params()
@@ -220,6 +270,10 @@ class SweepEngine:
         self.eos_tokens = collect_eog_tokens(self.libllama, self.vocab, self.gguf_meta)
         self.stop_strings = get_stop_strings(self.gguf_meta)
         self.native_topk = self._load_native_topk()
+        self.pattern_bank = CodePatternBank(
+            lambda s: self.tokenize(s, add_special=False),
+            token_to_str_fn=self.token_to_str,
+        )
 
     def _init_c_bindings(self) -> None:
         ll = self.libllama
@@ -378,6 +432,76 @@ class SweepEngine:
             rng = np.random.default_rng()
         return int(rng.choice(idx, p=p))
 
+    def _target_probs(self, l_ptr, temperature: float, top_p: float = 1.0) -> np.ndarray:
+        """Computes exact target next-token distribution softmax(logits / T) with optional top-p filter."""
+        logits = np.ctypeslib.as_array(l_ptr, shape=(self.vocab_size,)).astype(np.float64, copy=False)
+        scaled = (logits - float(np.max(logits))) / float(temperature)
+        scaled = np.maximum(scaled, -80.0)
+        p = np.exp(scaled)
+        p /= float(np.sum(p))
+        if 0.0 < top_p < 1.0:
+            v = len(p)
+            top_n = min(256, v)
+            cand_idx = np.argpartition(p, -top_n)[-top_n:]
+            cand_order = cand_idx[np.argsort(-p[cand_idx])]
+            csum = np.cumsum(p[cand_order])
+            if float(csum[-1]) >= top_p:
+                cutoff = int(np.searchsorted(csum, top_p, side="left")) + 1
+                keep = cand_order[:cutoff]
+                filtered = np.zeros_like(p)
+                filtered[keep] = p[keep]
+            else:
+                order = np.argsort(-p)
+                csum = np.cumsum(p[order])
+                cutoff = int(np.searchsorted(csum, top_p, side="left")) + 1
+                keep = order[:cutoff]
+                filtered = np.zeros_like(p)
+                filtered[keep] = p[keep]
+            filtered /= float(np.sum(filtered))
+            return filtered
+        return p
+
+    def _invalidate_kv(self) -> None:
+        self._cached_tokens = []
+        if getattr(self, "_ctx", None):
+            self.libllama.llama_free(self._ctx)
+            self._ctx = None
+            self._ctx_rs_seq = 0
+
+    def _acquire_context(self, req_rs_seq: int, allow_reuse: bool) -> Tuple[ctypes.c_void_p, Optional[ctypes.c_void_p]]:
+        if not allow_reuse:
+            self._invalidate_kv()
+        if self._ctx is not None and self._ctx_rs_seq == req_rs_seq:
+            mem = self.libllama.llama_get_memory(self._ctx) if hasattr(self.libllama, "llama_get_memory") else None
+            return self._ctx, mem
+
+        self._invalidate_kv()
+        batch_size = 512 if self.n_gpu_layers > 0 else 2048
+        cparams = self.libllama.llama_context_default_params()
+        _set_ctx_params_abi_safe(cparams, self.n_ctx, self.n_threads, batch_size, self.n_gpu_layers, req_rs_seq)
+
+        ctx = self.libllama.llama_init_from_model(self.model, cparams)
+        if not ctx and self.n_gpu_layers > 0:
+            _set_ctx_params_abi_safe(cparams, self.n_ctx, self.n_threads, 256, 0, req_rs_seq)
+            ctx = self.libllama.llama_init_from_model(self.model, cparams)
+        if not ctx and self._auto_gpu and self.n_gpu_layers > 0:
+            self.libllama.llama_model_free(self.model)
+            mparams = self.libllama.llama_model_default_params()
+            _set_model_gpu_layers_abi_safe(mparams, 0)
+            self.n_gpu_layers = 0
+            self.model = self.libllama.llama_model_load_from_file(self.model_path.encode("utf-8"), mparams)
+            if self.model:
+                cparams = self.libllama.llama_context_default_params()
+                _set_ctx_params_abi_safe(cparams, self.n_ctx, self.n_threads, 2048, 0, req_rs_seq)
+                ctx = self.libllama.llama_init_from_model(self.model, cparams)
+        if not ctx:
+            raise RuntimeError("Failed to initialize llama_context.")
+
+        self._ctx = ctx
+        self._ctx_rs_seq = req_rs_seq
+        mem = self.libllama.llama_get_memory(ctx) if hasattr(self.libllama, "llama_get_memory") else None
+        return ctx, mem
+
     def generate(
         self,
         prompt: str,
@@ -385,6 +509,11 @@ class SweepEngine:
         temperature: float = 0.0,
         stop: Optional[List[str]] = None,
         seed: Optional[int] = None,
+        code_context: Optional[str] = None,
+        structured_schema: Optional[Any] = None,
+        reuse_kv: Optional[bool] = None,
+        adaptive_k: Optional[bool] = None,
+        top_p: float = 1.0,
     ) -> Generator[str, None, None]:
         with self._lock:
             t0 = time.perf_counter()
@@ -392,35 +521,44 @@ class SweepEngine:
             if not prompt_tokens:
                 return
 
-            # Truncate left if prompt exceeds context budget
             if len(prompt_tokens) >= self.n_ctx - 4:
                 prompt_tokens = prompt_tokens[-(self.n_ctx - 8):]
 
             has_rs_api = hasattr(self.libllama, "llama_n_rs_seq")
             req_rs_seq = max(self.wavefront_k, 8) if (self.is_hybrid_recurrent and self.wavefront_k > 1 and has_rs_api) else 0
-            batch_size = 512 if self.n_gpu_layers > 0 else 2048
-            cparams = self.libllama.llama_context_default_params()
-            _set_ctx_params_abi_safe(cparams, self.n_ctx, self.n_threads, batch_size, self.n_gpu_layers, req_rs_seq)
+            use_reuse = self.reuse_kv if reuse_kv is None else bool(reuse_kv)
+            use_adaptive_k = self.adaptive_k if adaptive_k is None else bool(adaptive_k)
 
-            ctx = self.libllama.llama_init_from_model(self.model, cparams)
-            if not ctx and self.n_gpu_layers > 0:
-                # Retry with smaller batch / CPU offload fallback if VRAM was exhausted
-                _set_ctx_params_abi_safe(cparams, self.n_ctx, self.n_threads, 256, 0, req_rs_seq)
-                ctx = self.libllama.llama_init_from_model(self.model, cparams)
-            if not ctx and self._auto_gpu and self.n_gpu_layers > 0:
-                self.libllama.llama_model_free(self.model)
-                mparams = self.libllama.llama_model_default_params()
-                _set_model_gpu_layers_abi_safe(mparams, 0)
-                self.n_gpu_layers = 0
-                self.model = self.libllama.llama_model_load_from_file(self.model_path.encode("utf-8"), mparams)
-                if self.model:
-                    cparams = self.libllama.llama_context_default_params()
-                    _set_ctx_params_abi_safe(cparams, self.n_ctx, self.n_threads, 2048, 0, req_rs_seq)
-                    ctx = self.libllama.llama_init_from_model(self.model, cparams)
-            if not ctx:
-                raise RuntimeError("Failed to initialize llama_context.")
-            mem = self.libllama.llama_get_memory(ctx) if hasattr(self.libllama, "llama_get_memory") else None
-            router = WavefrontRouter(prompt_tokens)
+            ctx, mem = self._acquire_context(req_rs_seq, allow_reuse=use_reuse)
+
+            # Longest common prefix alignment against cached KV/recurrent state
+            lcp = 0
+            if use_reuse and self._cached_tokens:
+                limit = min(len(self._cached_tokens), len(prompt_tokens))
+                while lcp < limit and self._cached_tokens[lcp] == prompt_tokens[lcp]:
+                    lcp += 1
+                if lcp == len(prompt_tokens) and lcp > 0:
+                    lcp -= 1
+                if lcp < len(self._cached_tokens):
+                    if self.is_hybrid_recurrent:
+                        # Recurrent/SSM hidden states cannot rewind mid-sequence safely; reset when prefix diverges.
+                        ctx, mem = self._acquire_context(req_rs_seq, allow_reuse=False)
+                        lcp = 0
+                    elif not self._kv_rollback(ctx, mem, lcp):
+                        ctx, mem = self._acquire_context(req_rs_seq, allow_reuse=False)
+                        lcp = 0
+
+            kv_reused_tokens = lcp
+            to_prefill = prompt_tokens[lcp:]
+
+            router = AdaptiveWavefrontRouter(
+                prompt_tokens,
+                pattern_bank=self.pattern_bank,
+                prompt_text=prompt,
+                extra_text=code_context or "",
+                structured_schema=structured_schema,
+            )
+            k_ctrl = AdaptiveKController(self.wavefront_k)
             utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
             rng = np.random.default_rng(seed) if temperature > 0.0 else None
             if self.is_hybrid_recurrent:
@@ -437,19 +575,22 @@ class SweepEngine:
             accepted = 0
             generated = 0
             batch = None
+            confirmed_tokens = list(prompt_tokens)
+            kv_state_valid = False
+            rollback_ok = True
 
             try:
                 CHUNK = 512
-                for offset in range(0, len(prompt_tokens), CHUNK):
-                    chunk = prompt_tokens[offset:offset + CHUNK]
+                for offset in range(0, len(to_prefill), CHUNK):
+                    chunk = to_prefill[offset:offset + CHUNK]
                     batch_p = self.libllama.llama_batch_init(len(chunk) + 16, 0, 1)
                     try:
                         for i, tok in enumerate(chunk):
                             batch_p.token[i] = tok
-                            batch_p.pos[i] = offset + i
+                            batch_p.pos[i] = lcp + offset + i
                             batch_p.n_seq_id[i] = 1
                             batch_p.seq_id[i][0] = 0
-                            batch_p.logits[i] = 1 if (offset + i == len(prompt_tokens) - 1) else 0
+                            batch_p.logits[i] = 1 if (offset + i == len(to_prefill) - 1) else 0
                         batch_p.n_tokens = len(chunk)
                         if self.libllama.llama_decode(ctx, batch_p) != 0:
                             raise RuntimeError("llama_decode failed during prompt prefill.")
@@ -458,8 +599,10 @@ class SweepEngine:
 
                 l_ptr = self.libllama.llama_get_logits(ctx)
                 idx, p, H_local, margin = self._compute_entropy(l_ptr, 5)
-                prev_token: Optional[int] = prompt_tokens[-1]
-                next_token = self._select_token(idx, p, temperature, rng)
+                if temperature > 0.0:
+                    next_token, _ = speculative_sample_step(self._target_probs(l_ptr, temperature, top_p), None, rng)
+                else:
+                    next_token = int(idx[0])
 
                 curr_pos = len(prompt_tokens)
                 batch = self.libllama.llama_batch_init(self.wavefront_k + 4, 0, 1)
@@ -469,29 +612,24 @@ class SweepEngine:
                     if self._is_eog(next_token):
                         break
 
-                    # Speculative multi-token wavefront (K = 2..wavefront_k) when greedy & confident
+                    # Speculative multi-token wavefront (both T=0 greedy bit-exact and T>0 lossless)
                     draft_tokens: List[int] = []
+                    eff_draft_cap = k_ctrl.current_budget() if use_adaptive_k else (self.wavefront_k - 1)
                     gate_open = (
                         can_speculate
-                        and temperature <= 0.0
-                        and self.wavefront_k > 1
+                        and eff_draft_cap > 0
                         and H_local < self.entropy_threshold
                         and margin >= self.margin_threshold
                         and (generated + 2 <= max_tokens)
                         and (curr_pos + 2 < self.n_ctx)
                     )
                     if gate_open:
-                        p0, p1 = prev_token, next_token
-                        while (
-                            len(draft_tokens) < (self.wavefront_k - 1)
-                            and (generated + 1 + len(draft_tokens) < max_tokens)
-                            and (curr_pos + 1 + len(draft_tokens) < self.n_ctx)
-                        ):
-                            cand = router.query(p0, p1)
-                            if cand < 0 or self._is_eog(cand):
-                                break
-                            draft_tokens.append(cand)
-                            p0, p1 = p1, cand
+                        budget = min(
+                            eff_draft_cap,
+                            max_tokens - generated - 1,
+                            self.n_ctx - curr_pos - 2,
+                        )
+                        draft_tokens = router.project_wavefront(next_token, budget, self._is_eog)
 
                     batch.token[0] = next_token
                     batch.pos[0] = curr_pos
@@ -511,49 +649,62 @@ class SweepEngine:
                     sweeps += 1
                     proposed += len(draft_tokens)
 
+                    confirmed_tokens.append(next_token)
                     piece = utf8_dec.decode(self.token_to_bytes(next_token), final=False)
                     generated += 1
                     if piece:
                         tail_text = (tail_text + piece)[-64:]
                         if any(s and s in tail_text for s in stop_list):
+                            if draft_tokens:
+                                rollback_ok = self._kv_rollback(ctx, mem, curr_pos + 1)
                             break
                         yield piece
 
                     matched = 0
-                    hist_prev, hist_curr = prev_token, next_token
                     hit_stop = False
+                    router.observe_confirmed(next_token)
 
                     for j in range(len(draft_tokens) + 1):
                         lj_ptr = self.libllama.llama_get_logits_ith(ctx, j)
-                        idxj, pj, Hj, mj = self._compute_entropy(lj_ptr, 5)
-                        pred_tok = self._select_token(idxj, pj, temperature, rng)
-                        router.observe(hist_prev, hist_curr, pred_tok)
+                        idxj, _, Hj, mj = self._compute_entropy(lj_ptr, 5)
+                        draft_cand = draft_tokens[j] if (j < len(draft_tokens) and generated < max_tokens) else None
 
-                        if j < len(draft_tokens) and pred_tok == draft_tokens[j] and generated < max_tokens:
+                        if temperature > 0.0:
+                            p_full = self._target_probs(lj_ptr, temperature, top_p)
+                            pred_tok, acc_ok = speculative_sample_step(p_full, draft_cand, rng)
+                        else:
+                            pred_tok = int(idxj[0])
+                            acc_ok = (draft_cand is not None) and (pred_tok == draft_cand)
+
+                        if draft_cand is not None and acc_ok:
                             accepted += 1
                             matched += 1
+                            confirmed_tokens.append(pred_tok)
+                            router.observe_confirmed(pred_tok)
                             d_piece = utf8_dec.decode(self.token_to_bytes(pred_tok), final=False)
                             generated += 1
                             if d_piece:
                                 tail_text = (tail_text + d_piece)[-64:]
                                 if any(s and s in tail_text for s in stop_list):
+                                    if j + 1 < len(draft_tokens):
+                                        rollback_ok = self._kv_rollback(ctx, mem, curr_pos + 1 + matched)
                                     hit_stop = True
                                     break
                                 yield d_piece
-                            hist_prev, hist_curr = hist_curr, pred_tok
                         else:
                             if j < len(draft_tokens):
                                 if not self._kv_rollback(ctx, mem, curr_pos + 1 + matched):
                                     can_speculate = False
-                            prev_token = hist_curr
                             next_token = pred_tok
                             H_local, margin = Hj, mj
                             break
 
+                    k_ctrl.observe_sweep(len(draft_tokens), matched)
                     if hit_stop:
                         break
                     curr_pos += 1 + matched
 
+                kv_state_valid = use_reuse and rollback_ok and (not self.is_hybrid_recurrent or can_speculate)
                 rem = utf8_dec.decode(b"", final=True)
                 if rem:
                     yield rem
@@ -567,11 +718,21 @@ class SweepEngine:
                     "speculative_accepted": accepted,
                     "speculative_proposed": proposed,
                     "elapsed_seconds": dt,
+                    "prompt_tokens": len(prompt_tokens),
+                    "kv_prefix_reused_tokens": kv_reused_tokens,
+                    "kv_prefill_tokens": len(to_prefill),
+                    "final_alpha_ema": round(k_ctrl.alpha_ema, 4),
+                    "temperature": float(temperature),
                 }
                 if batch is not None:
                     self.libllama.llama_batch_free(batch)
                 router.close()
-                self.libllama.llama_free(ctx)
+                if kv_state_valid:
+                    self._cached_tokens = confirmed_tokens
+                elif use_reuse:
+                    self._invalidate_kv()
+                else:
+                    self._invalidate_kv()
 
     def generate_chat(
         self,
@@ -580,11 +741,28 @@ class SweepEngine:
         temperature: float = 0.0,
         stop: Optional[List[str]] = None,
         seed: Optional[int] = None,
+        code_context: Optional[str] = None,
+        structured_schema: Optional[Any] = None,
+        reuse_kv: Optional[bool] = None,
+        adaptive_k: Optional[bool] = None,
+        top_p: float = 1.0,
     ) -> Generator[str, None, None]:
         prompt = self.format_chat(messages)
-        yield from self.generate(prompt, max_tokens=max_tokens, temperature=temperature, stop=stop, seed=seed)
+        yield from self.generate(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stop=stop,
+            seed=seed,
+            code_context=code_context,
+            structured_schema=structured_schema,
+            reuse_kv=reuse_kv,
+            adaptive_k=adaptive_k,
+            top_p=top_p,
+        )
 
     def close(self) -> None:
+        self._invalidate_kv()
         if getattr(self, "model", None):
             self.libllama.llama_model_free(self.model)
             self.model = None

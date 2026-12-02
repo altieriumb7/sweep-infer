@@ -218,10 +218,11 @@ def main():
             "mlp_time_s": mlp_times[name],
         })
 
-    with open("pareto_frontier_results.json", "w") as f:
+    out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pareto_frontier_results.json")
+    with open(out_path, "w") as f:
         json.dump(results_summary, f, indent=2)
 
-    print("\n[+] Benchmark completed and results saved to pareto_frontier_results.json", flush=True)
+    print(f"\n[+] Benchmark completed and results saved to {out_path}", flush=True)
 
 if __name__ == "__main__":
     main()

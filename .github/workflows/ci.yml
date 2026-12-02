@@ -1,0 +1,77 @@
+name: SWEEP CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  native-and-tests:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Configure CMake (Portable Native Library)
+        run: cmake -S . -B build -DSWEEP_PORTABLE=ON -DSWEEP_ENABLE_CUDA=OFF
+
+      - name: Build Native Library
+        run: cmake --build build --config Release
+
+      - name: Stage Built Shared Library into build/bin
+        shell: bash
+        run: |
+          mkdir -p build/bin
+          find build -maxdepth 3 \( -name "*sweep*.so*" -o -name "*sweep*.dll" -o -name "*sweep*.dylib" \) -exec cp -fL {} build/bin/ \;
+          ls -la build/bin
+
+      - name: Install Package & Dev Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Smoke Test CLI Entry Points
+        run: |
+          sweep --help
+          sweep-server --help
+          sweep info
+
+      - name: Run Unit & C ABI Tests
+        run: python -m pytest tests/test_step3_features.py tests/test_c11_router.py tests/test_code_patterns.py tests/test_extended_compatibility.py tests/test_universal_llm_compatibility.py -v
+
+  packaging:
+    name: Build Distribution & Check Metadata
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build sdist & wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check dist/*
+
+      - name: Verify Wheel Install
+        run: |
+          python -m pip install dist/*.whl
+          sweep --help
+          sweep-server --help
+          sweep info

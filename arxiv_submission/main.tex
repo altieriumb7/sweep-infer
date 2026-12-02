@@ -254,6 +254,44 @@ On the integrated Radeon Vulkan backend, \texttt{Llama-3-8B} accelerates from $3
 
 Furthermore, while CPU execution remains $100.0\%$ bit-exact across all tested depths and architectures, GPU batched GEMM kernels (\texttt{mmq}) versus single-token GEMV (\texttt{mmvq}) inverted near-tied logits ($p_1=0.471$ vs.\ $p_2=0.454$) on one \texttt{Mistral-7B} $K=2$ reasoning run and on open-ended \texttt{Qwen3.5-9B} CUDA tasks ($1.06\times$ on code) due to non-associative FP16 Tensor Core accumulation, illustrating the physical boundary between deterministic CPU arithmetic and batched GPU floating-point execution.
 
+\subsection{Aspect E: Code-Aware Routing, Lossless Non-Greedy Sampling, and Multi-Turn Prefix Reuse (v2.2)}
+
+To lift code-synthesis and agentic tool-calling throughput without compromising distribution fidelity, SWEEP~v2.2 introduces four architectural refinements implemented across the standalone C11 router (\texttt{sweep\_router.c}) and the Python engine:
+\begin{enumerate}
+    \item \textbf{Separated Prompt/Generated Suffix Matching \& BPE Indentation Probing:} Maintaining disjoint inverted suffix indices ($L \le 16$) prevents natural-language prompt phrases from leaking into code blocks while enforcing an $L=2$ whitespace guard. A one-time tokenizer probe discovers model-specific BPE indentation merges---including $(4d-1)$-space tokens (3, 7, 11, or 15 leading spaces preceding spaced keywords)---paired with an AST-lite colon/bracket depth tracker, an ambiguity-guarded live symbol trie, and OpenAI JSON tool/schema extraction.
+    \item \textbf{Lossless Non-Greedy Speculative Sampling ($T > 0$):} Given normalized target probabilities $p = \operatorname{softmax}(\ell / T)$ and a deterministic candidate $d$ ($q(x)=\mathbf{1}[x=d]$), SWEEP accepts $d$ with probability $p(d)$ and otherwise resamples $x \neq d$ from $p_{\text{res}}(x) = p(x)/(1-p(d))$. For every token $x \in \mathcal{V}$, marginal emission probability equals $p(x)$ identically, verified statistically across $30{,}000$ Monte-Carlo draws (Total Variation Distance $<0.015$, Pearson $\chi^2 < 18.47$ at $p>0.001$).
+    \item \textbf{Multi-Turn KV Prefix Reuse \& Adaptive $K$ Control:} Longest-common-prefix alignment reuses prior conversation KV states (falling back to context reset only if a hybrid recurrent prefix diverges), while an online EMA controller dynamically scales wavefront depth to throttle noisy hypotheses.
+\end{enumerate}
+
+Table~\ref{tab:v22_workloads} reports reproducible v2.2 measurements on \texttt{Qwen3.5-9B}, \texttt{Meta-Llama-3-8B-Instruct}, and \texttt{Qwen2.5-14B-Instruct}. Unseen Python coding reaches \textbf{104.06~tok/s ($1.43\times$)} on RTX~5060~Ti CUDA and \textbf{7.51~tok/s ($1.51\times$)} on EPYC~7B12 CPU. The native C11 router accelerates \texttt{Meta-Llama-3-8B} coding on 8-thread CPU to \textbf{3.91~tok/s ($1.34\times$, $100\%$ bit-exact)}, non-greedy sampling at $T=0.6$ achieves \textbf{3.89~tok/s ($1.34\times$)} on code and \textbf{3.73~tok/s ($1.33\times$)} on JSON tool schemas, multi-turn Turn~2--3 wall time drops from $44.92$~s to \textbf{33.95~s ($1.32\times$)} with $84.0\%\text{--}86.6\%$ prompt prefix reuse, and \texttt{Qwen2.5-14B} scales by \textbf{1.34$\times$} on code and \textbf{1.35$\times$} on JSON schemas with exact parity.
+
+\begin{table}[ht]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llccc}
+\toprule
+\textbf{Model / Hardware} & \textbf{Workload (Setting)} & \textbf{$K=1$} & \textbf{SWEEP} & \textbf{Speedup} \\
+\midrule
+Qwen3.5-9B (RTX 5060 Ti CUDA) & Python \texttt{LRUCache} ($T=0$) & 72.70 & \textbf{104.06} & \textbf{1.43$\times$} \\
+Qwen3.5-9B (RTX 5060 Ti CUDA) & Unseen Trie Code ($T=0$) & 72.76 & \textbf{102.02} & \textbf{1.40$\times$} \\
+Qwen3.5-9B (RTX 5060 Ti CUDA) & Structured Repeat ($T=0$) & 72.76 & \textbf{256.30} & \textbf{3.52$\times$} \\
+Qwen3.5-9B (EPYC 7B12 CPU)    & Python \texttt{LRUCache} ($K=4$) & 4.97  & \textbf{7.51}   & \textbf{1.51$\times$} \\
+\midrule
+Llama-3-8B (C11 Router, CPU)  & Python \texttt{LRUCache} ($T=0$) & 2.91  & \textbf{3.91}   & \textbf{1.34$\times$} \\
+Llama-3-8B (CPU 8T)           & Python \texttt{PrefixTrie} ($T=0$) & 2.83 & \textbf{3.75}  & \textbf{1.32$\times$} \\
+Llama-3-8B (CPU 8T)           & Code \texttt{LRUCache} (\textbf{$T=0.6$}) & 2.90 & \textbf{3.89} & \textbf{1.34$\times$} \\
+Llama-3-8B (CPU 8T)           & JSON Tool Schema (\textbf{$T=0.6$}) & 2.81 & \textbf{3.73} & \textbf{1.33$\times$} \\
+Llama-3-8B (CPU 8T)           & Multi-Turn KV Reuse (T2+T3) & 44.92~s & \textbf{33.95~s} & \textbf{1.32$\times$} \\
+\midrule
+Qwen2.5-14B (CPU 8T)          & Python \texttt{LRUCache} ($T=0$) & 0.81  & \textbf{1.09}   & \textbf{1.34$\times$} \\
+Qwen2.5-14B (CPU 8T)          & JSON Tool Schema ($T=0$) & 0.72 & \textbf{0.97} & \textbf{1.35$\times$} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{SWEEP v2.2 Throughput (tok/s, or Wall-Clock Seconds for Turn~2+3 KV Reuse) Across Coding, JSON Tool Calling, and Non-Greedy Sampling ($T=0.6$). All $T=0$ Runs Achieve $100\%$ Bit-Exact Parity.}
+\label{tab:v22_workloads}
+\end{table}
+
 \section{Related Work and Comprehensive Comparison}
 
 Accelerating autoregressive transformer inference without loss of generative quality has emerged as one of the most active frontiers in systems research. Existing approaches broadly bifurcate into four architectural taxonomies:

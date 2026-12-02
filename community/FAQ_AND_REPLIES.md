@@ -78,8 +78,8 @@ In SWEEP:
 - A speculative candidate $c_t$ for position $t$ is accepted **if and only if** the target model's full, unpruned logit vector $L_{t}$ satisfies:
   $$\text{argmax}(L_t) == c_t$$
 - If $\text{argmax}(L_t) \ne c_t$, candidate $c_t$ is immediately discarded, and the exact verified token $t^* = \text{argmax}(L_t)$ is emitted instead.
-- This is mathematically identical to standard greedy autoregression.
-- **Empirical Proof:** Across 406 rigorous academic test evaluations spanning mathematical reasoning (GSM8K, 25 samples), code synthesis (HumanEval, 25 samples), and reading comprehension (BoolQ, 50 samples), the sequence equivalence between SWEEP and the greedy baseline was **100.0% (406 out of 406 exact token-for-token matches)**.
+- For **non-greedy sampling ($T > 0$, optional `top_p`)**, SWEEP runs exact speculative acceptance-resampling (`speculative_sample_step`): accepting $c_t$ with probability $p(c_t) = \operatorname{softmax}(L_t / T)_{c_t}$, and upon rejection resampling $t^* \neq c_t$ from $p(x)/(1 - p(c_t))$, guaranteeing identical target marginals (verified empirically across 30,000 Monte-Carlo draws: TVD $< 0.015$, Pearson $\chi^2 < 18.47$).
+- **Empirical Proof:** Across 406 rigorous academic test evaluations spanning mathematical reasoning (GSM8K, 25 samples), code synthesis (HumanEval, 25 samples), and reading comprehension (BoolQ, 50 samples), the greedy sequence equivalence between SWEEP and baseline was **100.0% (406 out of 406 exact token-for-token matches)**, matching v2.2 C11 and Python coding/JSON runs (`Meta-Llama-3-8B` and `Qwen2.5-14B`).
 
 ---
 
@@ -122,7 +122,7 @@ SWEEP avoids this by structuring the batch layout:
 ### Question 7: How can enterprise companies and developers use SWEEP as a drop-in replacement for Ollama or vLLM?
 
 **Short Answer:**  
-SWEEP includes a built-in, production-grade HTTP server (`sweep serve --port 11434`) that natively implements the exact **Ollama REST API** (`/api/generate`, `/api/chat`, `/api/tags`) and **OpenAI API** (`/v1/chat/completions`).
+SWEEP includes a built-in HTTP server (`sweep serve --port 11434` or `sweep-server`) implementing the **Ollama REST API** (`/api/generate`, `/api/chat`, `/api/tags`) and **OpenAI API** (`/v1/chat/completions`) with full support for `tools`, `response_format` schema seeding, persistent multi-turn KV prefix caching (`prompt_tokens_details.cached_tokens`), and streaming `include_usage`.
 
 **Detailed Technical Answer:**  
 No client code modifications are necessary.

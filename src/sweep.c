@@ -15,6 +15,7 @@
 
 #include "sweep.h"
 #include "sweep_isa.h"
+#include "sweep_router.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -103,15 +104,16 @@ typedef struct {
 } llama_api_t;
 
 struct sweep_engine {
-    sweep_config_t config;
-    llama_api_t    api;
-    llama_model_p  model;
-    llama_vocab_p  vocab;
-    int32_t        vocab_size;
-    int32_t        eos_tok;
-    int32_t        eot_tok;
-    bool           is_hybrid_recurrent;
-    sweep_stats_t  last_stats;
+    sweep_config_t     config;
+    llama_api_t        api;
+    llama_model_p      model;
+    llama_vocab_p      vocab;
+    int32_t            vocab_size;
+    int32_t            eos_tok;
+    int32_t            eot_tok;
+    bool               is_hybrid_recurrent;
+    sweep_code_bank_t* code_bank;
+    sweep_stats_t      last_stats;
 };
 
 static double get_time_sec(void) {
@@ -290,11 +292,35 @@ SWEEP_API sweep_config_t sweep_default_config(void) {
 }
 
 SWEEP_API const char* sweep_version(void) {
-    return "SWEEP 2.1.0 (Universal Cross-Architecture Wavefront Engine)";
+    return "SWEEP 2.2.0 (Universal Cross-Architecture Wavefront Engine)";
 }
 
 SWEEP_API const char* sweep_isa(void) {
     return sweep_isa_name();
+}
+
+static int32_t sweep_cb_tokenize(void* ud, const char* text, int32_t* out_toks, int32_t max_toks) {
+    sweep_engine_t* e = (sweep_engine_t*)ud;
+    if (!e || !e->vocab || !text || !out_toks || max_toks <= 0) return 0;
+    int32_t n = e->api.llama_tokenize(e->vocab, text, (int32_t)strlen(text), out_toks, max_toks, false, false);
+    return (n > 0) ? n : 0;
+}
+
+static int32_t sweep_cb_piece(void* ud, int32_t tok, char* buf, int32_t buf_cap) {
+    sweep_engine_t* e = (sweep_engine_t*)ud;
+    if (!e || !e->vocab || !buf || buf_cap <= 1) return 0;
+    int32_t n = e->api.llama_token_to_piece(e->vocab, tok, buf, buf_cap - 1, 0, false);
+    if (n < 0) {
+        buf[0] = '\0';
+        return 0;
+    }
+    if (n >= buf_cap) n = buf_cap - 1;
+    buf[n] = '\0';
+    return n;
+}
+
+static bool sweep_cb_is_eog(void* ud, int32_t tok) {
+    return is_eog_token((const sweep_engine_t*)ud, tok);
 }
 
 SWEEP_API sweep_engine_t* sweep_create(const sweep_config_t* config) {
@@ -330,11 +356,16 @@ SWEEP_API sweep_engine_t* sweep_create(const sweep_config_t* config) {
     engine->eos_tok = engine->api.llama_vocab_eos ? engine->api.llama_vocab_eos(engine->vocab) : 2;
     engine->eot_tok = engine->api.llama_vocab_eot ? engine->api.llama_vocab_eot(engine->vocab) : -1;
     engine->is_hybrid_recurrent = detect_hybrid_arch(engine);
+    engine->code_bank = sweep_code_bank_create(sweep_cb_tokenize, sweep_cb_piece, engine);
     return engine;
 }
 
 SWEEP_API void sweep_free(sweep_engine_t* engine) {
     if (!engine) return;
+    if (engine->code_bank) {
+        sweep_code_bank_free(engine->code_bank);
+        engine->code_bank = NULL;
+    }
     if (engine->model && engine->api.llama_model_free) {
         engine->api.llama_model_free(engine->model);
     }
@@ -403,8 +434,16 @@ SWEEP_API int32_t sweep_generate(
     llama_context_p ctx = engine->api.llama_init_from_model(engine->model, cp);
     if (!ctx) { free(prompt_toks); return -4; }
 
-    sweep_ngram_table_t* router = sweep_ngram_create();
-    sweep_ngram_seed(router, prompt_toks, n_prompt);
+    sweep_router_t* router = sweep_router_create(
+        engine->code_bank,
+        sweep_cb_tokenize,
+        sweep_cb_piece,
+        sweep_cb_is_eog,
+        engine,
+        prompt_toks,
+        n_prompt,
+        prompt
+    );
 
     /* Prefill prompt in chunks of 512 */
     const int32_t CHUNK = 512;
@@ -422,7 +461,7 @@ SWEEP_API int32_t sweep_generate(
         int32_t rc = engine->api.llama_decode(ctx, pb);
         engine->api.llama_batch_free(pb);
         if (rc != 0) {
-            sweep_ngram_free(router);
+            sweep_router_free(router);
             engine->api.llama_free(ctx);
             free(prompt_toks);
             return -5;
@@ -435,7 +474,6 @@ SWEEP_API int32_t sweep_generate(
     float*  logits = engine->api.llama_get_logits(ctx);
     synaptic_topk_entropy_avx2(logits, engine->vocab_size, 5, top_idx, top_prob, &H_local, &margin);
 
-    int32_t prev_tok = prompt_toks[n_prompt - 1];
     int32_t next_tok = top_idx[0];
     int32_t curr_pos = n_prompt;
     int32_t generated = 0;
@@ -443,7 +481,7 @@ SWEEP_API int32_t sweep_generate(
 
     llama_batch_t batch = engine->api.llama_batch_init(max_k + 2, 0, 1);
     char piece_buf[256];
-    int32_t draft_buf[8];
+    int32_t draft_buf[16];
     bool stop_requested = false;
     bool can_speculate = engine->is_hybrid_recurrent
         ? (engine->api.llama_n_rs_seq && engine->api.llama_n_rs_seq(ctx) > 0)
@@ -454,6 +492,7 @@ SWEEP_API int32_t sweep_generate(
 
         int32_t draft_len = 0;
         bool gate_open = can_speculate &&
+                         (router != NULL) &&
                          (max_k > 1) &&
                          (H_local < engine->config.entropy_threshold) &&
                          (margin >= engine->config.margin_threshold) &&
@@ -461,13 +500,14 @@ SWEEP_API int32_t sweep_generate(
                          (curr_pos + 2 < engine->config.n_ctx);
 
         if (gate_open) {
-            int32_t p0 = prev_tok, p1 = next_tok;
-            while (draft_len < (max_k - 1) && (generated + 1 + draft_len < max_new_tokens) && (curr_pos + 1 + draft_len < engine->config.n_ctx)) {
-                int32_t cand = sweep_ngram_query(router, p0, p1);
-                if (cand < 0 || is_eog_token(engine, cand)) break;
-                draft_buf[draft_len++] = cand;
-                p0 = p1;
-                p1 = cand;
+            int32_t rem_gen = max_new_tokens - generated - 1;
+            int32_t rem_ctx = engine->config.n_ctx - curr_pos - 1;
+            int32_t max_draft = max_k - 1;
+            if (rem_gen < max_draft) max_draft = rem_gen;
+            if (rem_ctx < max_draft) max_draft = rem_ctx;
+            if (max_draft > 16) max_draft = 16;
+            if (max_draft > 0) {
+                draft_len = sweep_router_project(router, next_tok, draft_buf, max_draft);
             }
         }
 
@@ -491,6 +531,7 @@ SWEEP_API int32_t sweep_generate(
         proposed += draft_len;
 
         /* Emit confirmed next_tok */
+        if (router) sweep_router_observe(router, next_tok);
         sweep_token_to_piece(engine, next_tok, piece_buf, sizeof(piece_buf));
         generated++;
         if (callback && !callback(next_tok, piece_buf, user_data)) {
@@ -499,33 +540,28 @@ SWEEP_API int32_t sweep_generate(
         }
 
         int32_t matched = 0;
-        int32_t hist_prev = prev_tok;
-        int32_t hist_curr = next_tok;
 
         for (int32_t j = 0; j <= draft_len; ++j) {
             float* lj = engine->api.llama_get_logits_ith(ctx, j);
             synaptic_topk_entropy_avx2(lj, engine->vocab_size, 5, top_idx, top_prob, &H_local, &margin);
             int32_t pred = top_idx[0];
-            sweep_ngram_insert(router, hist_prev, hist_curr, pred);
 
             if (j < draft_len && pred == draft_buf[j] && generated < max_new_tokens) {
                 accepted++;
                 matched++;
+                if (router) sweep_router_observe(router, pred);
                 sweep_token_to_piece(engine, pred, piece_buf, sizeof(piece_buf));
                 generated++;
                 if (callback && !callback(pred, piece_buf, user_data)) {
                     stop_requested = true;
                     break;
                 }
-                hist_prev = hist_curr;
-                hist_curr = pred;
             } else {
                 if (j < draft_len) {
                     if (!kv_rollback(engine, ctx, curr_pos + 1 + matched)) {
                         can_speculate = false;
                     }
                 }
-                prev_tok = hist_curr;
                 next_tok = pred;
                 break;
             }
@@ -543,7 +579,7 @@ SWEEP_API int32_t sweep_generate(
     engine->last_stats.tokens_per_second = (elapsed > 0.0) ? ((double)generated / elapsed) : 0.0;
 
     engine->api.llama_batch_free(batch);
-    sweep_ngram_free(router);
+    sweep_router_free(router);
     engine->api.llama_free(ctx);
     free(prompt_toks);
     return generated;

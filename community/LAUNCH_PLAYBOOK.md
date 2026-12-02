@@ -75,17 +75,18 @@ All benchmarks were run on complete, unpruned foundation models (**Meta-Llama-3-
 | :--- | :--- | :--- | :--- | :--- |
 | **Desktop CPU: Intel Core i5-14600KF** (14C/20T, Dual-Channel DDR5) | 4.19 tok/s (238.6 ms) | **10.58 tok/s (94.5 ms)** | **2.52×** | $K=6$ Wavefront; breaks the 10 tok/s CPU barrier |
 | **Mobile APU: AMD Ryzen 7 7730U** (15W TDP, DDR4-3200) | 3.94 tok/s (253.5 ms) | **12.67 tok/s (78.9 ms)** | **3.21×** | $K=4$ Wavefront in a 15W battery envelope |
-| **Discrete GPU: NVIDIA RTX 5070 Ti** (16GB GDDR7, Blackwell SM 12.0) | 148.48 tok/s | **178.31 tok/s** (HumanEval) | **1.20×** | Reaches **256.3 tok/s** on long context |
+- **Discrete GPU: NVIDIA RTX 5070 Ti** (16GB GDDR7, Blackwell SM 12.0) | 148.48 tok/s | **178.31 tok/s** (HumanEval) | **1.20×** | Reaches **256.30 tok/s (3.52×)** on Qwen3.5-9B RTX 5060 Ti (`1.43×` on Python `LRUCache`) |
 | **GPU Energy Efficiency** (RTX 5070 Ti) | 248.4 W (1.71 J/tok) | **100.6 W (0.68 J/tok)** | **-60.2% Energy** | GDDR7 bus sleep during wavefront verification |
+| **v2.2 Coding / JSON / $T=0.6$ / Multi-Turn** (Meta-Llama-3-8B & Qwen2.5-14B, CPU 8T) | 2.83 / 0.81 tok/s | **3.75–3.91 tok/s** (8B) / **1.09 tok/s** (14B) | **1.32×–1.35×** | Includes **$T=0.6$ lossless sampling** (`1.34×`) and **Turn 2+3 KV prefix reuse** (`1.32×`, 84–87% tokens cached) |
 
-- **Bit-Level Equivalence:** 406/406 test sequences identical to greedy baseline (GSM8K, HumanEval, BoolQ).
-- **SIMD Entropy Gating Overhead:** 6.72 µs (AVX-2) / 12.9 µs (CUDA warp reduction) — $< 0.1\%$ of the DRAM cycle time.
+- **Bit-Level Equivalence:** 406/406 test sequences identical to greedy baseline (`T=0.0`), plus exact marginal distribution parity at `T > 0` via rejection resampling (Monte-Carlo TVD `< 0.015` over 30,000 draws).
+- **SIMD & C11 Router Overhead:** 6.72 µs (AVX-2) / 12.9 µs (CUDA warp reduction) plus pure C11 code-aware BPE/symbol router (`src/sweep_router.c`) — $< 0.1\%$ of DRAM cycle time.
 
 ---
 
-### Quickstart & Drop-in Ollama Server
+### Quickstart & Drop-in Ollama / OpenAI Server
 
-You can install SWEEP directly from source:
+You can install SWEEP directly from source (or via Docker with `Dockerfile`):
 
 ```bash
 git clone https://github.com/altieriumb7/sweep-infer.git
@@ -95,62 +96,61 @@ pip install -e .
 
 #### 1. Interactive Terminal Chat
 ```bash
-sweep chat --model ./models/Meta-Llama-3-8B-Instruct-Q4_K_M.gguf --gpu-layers 0
+sweep chat --model ./models/Meta-Llama-3-8B-Instruct.Q4_K_M.gguf --gpu-layers 0 --wavefront-k 6
 ```
 
 #### 2. Drop-in Replacement for Ollama & OpenAI APIs
-SWEEP comes with a high-concurrency drop-in server that exposes the exact Ollama (`/api/generate`, `/api/chat`) and OpenAI (`/v1/chat/completions`) REST endpoints:
+SWEEP exposes compatible Ollama (`/api/generate`, `/api/chat`) and OpenAI (`/v1/chat/completions` with `tools`, `response_format` JSON schema seeding, `code_context`, `cached_tokens`, and `stream_options.include_usage`) endpoints:
 
 ```bash
 # Serves on port 11434 (default Ollama port)
-sweep serve --model ./models/Meta-Llama-3-8B-Instruct-Q4_K_M.gguf --port 11434 --gpu-layers 0
+sweep serve --model ./models/Meta-Llama-3-8B-Instruct.Q4_K_M.gguf --port 11434 --gpu-layers 0
 ```
 
-You can now use Open-WebUI, Cursor, Continue.dev, or Python `openai`/`ollama` SDKs without changing a single line of client application code!
+You can now point Open-WebUI, Cursor, Continue.dev, or Python `openai`/`ollama` SDKs directly to `http://localhost:11434`!
 
 #### 3. Native Python API
 ```python
 from sweep import SweepEngine
 
 engine = SweepEngine(
-    model_path="./models/Meta-Llama-3-8B-Instruct-Q4_K_M.gguf",
-    wavefront_k=4,
-    n_gpu_layers=0  # 0 for CPU, 99 for full GPU offload
+    model_path="llama3:latest",
+    wavefront_k=6,
+    n_gpu_layers=0,  # 0 for CPU, -1 for auto GPU, 99 for full GPU offload
 )
 
-prompt = "Write an optimized Python function to find the longest palindromic substring:"
-for token in engine.generate(prompt, max_tokens=256):
-    print(token, end="", flush=True)
+prompt = "Write an optimized Python class LRUCache using OrderedDict:"
+for piece in engine.generate(prompt, max_tokens=128, temperature=0.6, seed=42):
+    print(piece, end="", flush=True)
 
-stats = engine.get_telemetry()
-print(f"\nSpeed: {stats.tokens_per_second:.2f} tok/s | Acceptance Rate: {stats.acceptance_rate * 100:.1f}%")
+stats = engine.get_stats()
+print(f"\nSpeed: {stats['tokens_per_second']:.2f} tok/s | Acceptance: {stats['acceptance_rate'] * 100:.1f}%")
+engine.close()
 ```
 
 ---
 
 ### Architecture Comparison
 
-| Feature | Draft-Model Spec (`--draft`) | Medusa / EAGLE | Prompt Lookup (PLD) | **SWEEP** |
+| Feature | Draft-Model Spec (`--draft`) | Medusa / EAGLE | Prompt Lookup (PLD) | **SWEEP (v2.2)** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Auxiliary Weights** | 1.0 – 2.5 GB (Draft Model) | 50 – 200 MB (Heads) | 0 MB | **0 MB (< 1 MB metadata)** |
 | **Model Retraining** | Not required | **Required (Heavy)** | Not required | **None (Zero Retraining)** |
-| **GGUF Compatibility**| High | Low | High | **100% Plug-and-Play** |
+| **GGUF & Hybrid Compat.** | High (no SSM support) | Low | High | **Dense + Hybrid SSM/DeltaNet** |
 | **CPU Memory Impact** | **Severe bus bottleneck** | Moderate | Low | **Single Memory Sweep** |
-| **Uncertainty Gating** | Static $K$ | Tree-pruned | None (Blind) | **AVX-2 Shannon Entropy (6.7 µs)** |
-| **Rollback Penalty**   | Re-run forward pass | Branch rollback | High | **Zero-Penalty ($O(1)$ ring reset)**|
-| **Bit-Level Identity**| 100% Exact | Approximate | 100% Exact | **100.0% Exact (406/406)** |
+| **Coding & $T > 0$ Support** | Needs external draft | Approximate | Prose-only | **BPE/AST-Lite Router + Lossless $T > 0$** |
+| **Rollback Penalty**   | Re-run forward pass | Branch rollback | High | **Zero-Penalty ($O(1)$ ring reset)** |
+| **Output Parity** | Exact | Approximate | Exact | **100% Bit-Exact ($T=0$) / Exact Marginal ($T>0$)** |
 
 ---
 
 ### Open Source & Roadmap
 
 SWEEP is released under the permissive **MIT License**.
-Roadmap items for community contribution:
-1. Native `llama.cpp` upstream PR (Discussion thread opened!).
-2. Apple Silicon Metal kernel acceleration for Unified Memory Architectures (UMA).
-3. Dynamic $K$-wavefront scaling based on real-time hardware thermals and DRAM bandwidth counters.
-
-Check it out, test it on your hardware, and let me know your thoughts or feedback in the comments!
+What's already landed in v2.2 & what's next:
+1. C11 code-aware router (`src/sweep_router.c`), lossless $T > 0$ speculative sampling, online EMA `K` scaling, and multi-turn KV prefix reuse (landed in v2.2!).
+2. Self-contained `llama.cpp` C11/C++ integration kit (`community/llamacpp_wavefront_patch/`) alongside `community/llamacpp_rfc.md`.
+3. Upcoming: expanded Apple Silicon Metal kernel benchmarks and upstream `llama.cpp` RFC submission.
 ```
 
 ---
@@ -206,13 +206,15 @@ On unmodified, production-grade 7B/8B models (Meta-Llama-3-8B and Qwen2.5-7B, Q4
 - **Desktop CPU (Intel Core i5-14600KF, DDR5):**
   - Baseline: 4.19 tok/s (238.6 ms/tok)
   - SWEEP (K=6): **10.58 tok/s (94.5 ms/tok)** — **2.52x speedup**, breaking the 10 tok/s barrier on commodity desktop hardware.
-- **Discrete Blackwell GPU (NVIDIA RTX 5070 Ti, GDDR7 735 GB/s):**
-  - HumanEval generation: **178.31 tok/s** vs 148.48 tok/s baseline (1.20x).
-  - Context scaling (prompt len 1984): **241.8 tok/s** vs 136.0 tok/s baseline (1.78x).
-  - Power consumption: Drops from 248.4 W to **100.6 W** (**60.2% reduction in Joules/token**), as GDDR7 memory bus activity is amortized.
-- **Mathematical Invariance:** Evaluated across 406 test sequences in GSM8K, HumanEval, and BoolQ: **100.0% bit-a-bit numerical identity** with standard greedy decoding.
+- **Discrete Blackwell GPU (NVIDIA RTX 5070 Ti / RTX 5060 Ti):**
+  - HumanEval generation (RTX 5070 Ti): **178.31 tok/s** vs 148.48 tok/s baseline (1.20x), dropping power from 248.4 W to **100.6 W** (**60.2% reduction in Joules/token**).
+  - Unseen coding & structured workloads (Qwen3.5-9B on RTX 5060 Ti CUDA): **104.06 tok/s** (`1.43x`) on Python `LRUCache` and **256.30 tok/s** (`3.52x`) on structured synthesis.
+- **v2.2 Real-World Coding, Lossless $T=0.6$ Sampling, Tools & Multi-Turn KV Reuse:**
+  - Native C11 code-aware router (`src/sweep_router.c`) accelerates `Meta-Llama-3-8B` coding to **3.91 tok/s** (`1.34x`, 100% bit-exact) and `Qwen2.5-14B` coding/JSON tool calling by **1.34x–1.35x** on 8T CPU.
+  - Lossless acceptance-rejection sampling preserves exact token marginals at `temperature=0.6` (`3.89 tok/s`, **1.34x** on 8B code; `3.73 tok/s`, **1.33x** on JSON tool schemas), while multi-turn KV prefix reuse cuts Turn 2+3 wall time by **1.32x** (84.0%–86.6% prompt tokens reused).
+- **Mathematical Invariance:** Evaluated across 406 test sequences in GSM8K, HumanEval, and BoolQ: **100.0% bit-a-bit numerical identity** at `T=0`, plus verified non-greedy statistical parity at `T > 0`.
 
-The project is fully open source under the MIT license, includes a drop-in Ollama/OpenAI API server, and a pure C header (`include/sweep.h`). I welcome questions on the kernel implementations and microarchitectural profiling!
+The project is MIT-licensed, includes a pure C11 library (`include/sweep.h`, `src/sweep_router.c`), a `llama.cpp` integration kit (`community/llamacpp_wavefront_patch/`), Dockerfile/GitHub CI, and an Ollama + OpenAI drop-in server supporting `tools`, `response_format` schema seeding, and SSE `usage` telemetry.
 ```
 
 ---
@@ -360,7 +362,7 @@ Evaluated on `Meta-Llama-3-8B-Instruct.Q4_K_M.gguf` (406 test sequences):
 
 ### Implementation & Upstream Roadmap
 
-1. **Step 1:** Add an optional in-process wavefront generator helper to `common/speculative.cpp`.
+1. **Step 1 (Ready in `community/llamacpp_wavefront_patch/`):** Standalone C11 code-aware router (`src/sweep_router.h` / `src/sweep_router.c`) + C++ wrapper (`wavefront_draft.hpp` / `wavefront_draft.cpp`) ready to drop into `common/`.
 2. **Step 2:** Expose high-speed SIMD Shannon entropy calculation in `ggml-cpu` and `ggml-cuda`.
 3. **Step 3:** Introduce CLI flag `--wavefront-k [2..6]` and `--wavefront-entropy [float]` to `llama-cli` and `llama-server`.
 
