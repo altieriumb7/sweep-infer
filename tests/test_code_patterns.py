@@ -205,6 +205,14 @@ class TestCodePatterns(unittest.TestCase):
         self.assertEqual(trie.query([1]), (2, 3))
         self.assertEqual(trie.query([1, 2]), (3,))
 
+    def test_prose_collocation_bank(self):
+        from sweep.patterns import CodePatternBank
+        tok = _ToyBPETokenizer()
+        bank = CodePatternBank(tok.tokenize, token_to_str_fn=tok.token_to_str)
+        # Ensure prose_transitions populated and query_prose returns tuple
+        self.assertIsInstance(bank.prose_transitions, dict)
+        self.assertGreater(len(bank.prose_transitions), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

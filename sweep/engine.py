@@ -439,11 +439,14 @@ class SweepEngine:
 
     def _target_probs(self, l_ptr, temperature: float, top_p: float = 1.0) -> np.ndarray:
         """Computes exact target next-token distribution softmax(logits / T) with optional top-p filter."""
-        logits = np.ctypeslib.as_array(l_ptr, shape=(self.vocab_size,)).astype(np.float64, copy=False)
-        scaled = (logits - float(np.max(logits))) / float(temperature)
-        scaled = np.maximum(scaled, -80.0)
+        logits = np.ctypeslib.as_array(l_ptr, shape=(self.vocab_size,))
+        inv_t = np.float32(1.0 / float(temperature))
+        scaled = (logits - np.max(logits)) * inv_t
+        np.maximum(scaled, np.float32(-80.0), out=scaled)
         p = np.exp(scaled)
-        p /= float(np.sum(p))
+        p_f64 = p.astype(np.float64, copy=False)
+        p_f64 /= float(np.sum(p_f64))
+        p = p_f64
         if 0.0 < top_p < 1.0:
             v = len(p)
             top_n = min(256, v)

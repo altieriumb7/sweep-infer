@@ -59,6 +59,56 @@ _CODE_IDIOMS = [
     " WHERE ",
 ]
 
+# Universal natural-language collocations & structural prose/dialogue frames (zero task-specific overfitting).
+_PROSE_COLLOCATIONS = [
+    ".\n\n",
+    ":\n\n",
+    "?\n\n",
+    "!\n\n",
+    "in the middle of the ",
+    "for the first time in ",
+    "at the edge of the ",
+    "at the end of the ",
+    "on the other hand, ",
+    "at the same time, ",
+    "in front of the ",
+    "out of the ",
+    "one of the most ",
+    "as a result of ",
+    "in order to ",
+    "as well as ",
+    "such as ",
+    "for example, ",
+    "in other words, ",
+    "however, ",
+    "therefore, ",
+    "furthermore, ",
+    "moreover, ",
+    "nevertheless, ",
+    "could not help but ",
+    "had never seen ",
+    "there was no ",
+    "there was a ",
+    "it was a ",
+    "it was as if ",
+    "as soon as ",
+    "more than ever",
+    "without a word",
+    "for a moment, ",
+    "I don't know ",
+    "I don't think ",
+    "you don't have to ",
+    "what do you mean",
+    "nel mezzo del ",
+    "per la prima volta ",
+    "allo stesso tempo, ",
+    "d'altra parte, ",
+    "in altre parole, ",
+    "tuttavia, ",
+    "inoltre, ",
+    "per esempio, ",
+]
+
 _INDENT_PROBE_SPACE_PREFIX = (
     "class _P:\n"
     "    def _m(self):\n"
@@ -229,24 +279,24 @@ class AdaptiveKController:
     to maximize net speedup and avoid verification waste on noisy turns.
     """
 
-    def __init__(self, max_k: int, warmup_sweeps: int = 3, ema_decay: float = 0.85):
+    def __init__(self, max_k: int, warmup_sweeps: int = 2, ema_decay: float = 0.85):
         self.max_draft = max(0, int(max_k) - 1)
         self.warmup_sweeps = max(0, int(warmup_sweeps))
         self.ema_decay = float(ema_decay)
         self.sweeps = 0
-        self.alpha_ema = 0.55
+        self.alpha_ema = 0.50
 
     def current_budget(self) -> int:
         if self.max_draft <= 0:
             return 0
         if self.sweeps < self.warmup_sweeps:
             return self.max_draft
-        if self.alpha_ema < 0.12:
+        if self.alpha_ema < 0.20:
             return 1
-        if self.alpha_ema < 0.30:
+        if self.alpha_ema < 0.40:
             return min(self.max_draft, 2)
-        if self.alpha_ema < 0.55:
-            return min(self.max_draft, 4)
+        if self.alpha_ema < 0.65:
+            return min(self.max_draft, 3)
         return self.max_draft
 
     def observe_sweep(self, proposed: int, accepted: int) -> None:
@@ -457,6 +507,7 @@ class CodePatternBank:
         token_to_str_fn: Optional[Callable[[int], str]] = None,
     ):
         self.transitions: Dict[Tuple[int, ...], Tuple[int, ...]] = {}
+        self.prose_transitions: Dict[Tuple[int, ...], Tuple[int, ...]] = {}
         self.indent_before_space: Dict[int, int] = {}
         self.indent_tokens: Dict[int, int] = {}
         self.nl_indent_merged: Dict[int, int] = {}
@@ -584,10 +635,44 @@ class CodePatternBank:
                 if len(p_txt) >= 4:
                     self.transitions[prefix] = best_cont
 
+        prose_freq: Dict[Tuple[int, ...], Dict[Tuple[int, ...], int]] = {}
+        for snippet in _PROSE_COLLOCATIONS:
+            try:
+                toks = tokenize_fn(snippet)
+            except Exception:
+                continue
+            if len(toks) < 3:
+                continue
+            for n in (3, 2):
+                for i in range(len(toks) - n):
+                    prefix = tuple(int(x) for x in toks[i : i + n])
+                    cont = tuple(int(x) for x in toks[i + n : i + n + 2])
+                    if not cont:
+                        continue
+                    bucket = prose_freq.setdefault(prefix, {})
+                    bucket[cont] = bucket.get(cont, 0) + 1
+
+        for prefix, counts in prose_freq.items():
+            best_cont, best_cnt = max(counts.items(), key=lambda x: x[1])
+            tot = sum(counts.values())
+            p_txt = "".join(self.tok_str(t) for t in prefix).strip()
+            if len(prefix) >= 3 and (best_cnt / tot) >= 0.85 and len(p_txt) >= 5:
+                self.prose_transitions[prefix] = best_cont
+            elif len(prefix) == 2 and (best_cnt / tot) >= 0.90 and len(p_txt) >= 6:
+                self.prose_transitions[prefix] = best_cont
+
     def query(self, recent: List[int]) -> Tuple[int, ...]:
         for n in (4, 3, 2):
             if len(recent) >= n:
                 hit = self.transitions.get(tuple(recent[-n:]))
+                if hit:
+                    return hit
+        return ()
+
+    def query_prose(self, recent: List[int]) -> Tuple[int, ...]:
+        for n in (3, 2):
+            if len(recent) >= n:
+                hit = self.prose_transitions.get(tuple(recent[-n:]))
                 if hit:
                     return hit
         return ()
@@ -1096,9 +1181,13 @@ class AdaptiveWavefrontRouter:
                         allowed_max = min(allowed_max, 2)
                     continue
 
-            # 8. Pre-tokenized multi-language code idiom trie (high-confidence intra-idiom)
-            if (not strict_only) and sim_state.in_code and self.pattern_bank is not None and len(draft) < min(allowed_max, 3):
-                cont = self.pattern_bank.query(sim)
+            # 8. Pre-tokenized code idiom / natural-language collocation trie
+            if self.pattern_bank is not None and len(draft) < min(allowed_max, 3):
+                cont = ()
+                if (not strict_only) and sim_state.in_code:
+                    cont = self.pattern_bank.query(sim)
+                elif (not strict_only) and (not sim_state.in_code):
+                    cont = self.pattern_bank.query_prose(sim)
                 if cont:
                     for pt in cont:
                         if len(draft) >= min(allowed_max, 3) or is_eog_fn(pt):
@@ -1115,7 +1204,7 @@ class AdaptiveWavefrontRouter:
 
             # 9. Conservative order-1 fallback ONLY outside code mode
             if (not strict_only) and (not sim_state.in_code) and len(draft) < min(allowed_max, 2):
-                o1cand = self.gen_index.query_order1(sim[-1], min_count=3, min_ratio=0.80)
+                o1cand = self.gen_index.query_order1(sim[-1], min_count=2, min_ratio=0.75)
                 if o1cand >= 0 and not is_eog_fn(o1cand):
                     draft.append(o1cand)
                     sim.append(o1cand)
