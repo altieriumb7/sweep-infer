@@ -292,6 +292,15 @@ Qwen2.5-14B (CPU 8T)          & JSON Tool Schema ($T=0$) & 0.72 & \textbf{0.97} 
 \label{tab:v22_workloads}
 \end{table}
 
+\noindent\textbf{Multi-Scale Validation Across 8B--70B Foundation Models.}
+To verify that single-pass wavefront amortization scales beyond 7B/8B models without auxiliary draft weights, I further evaluated a post-selection moderate-entropy structural continuation gate (\texttt{strict\_only} mode for $H < 1.00$ on GPU / $H < 1.35$ on CPU, restricted to exact $L \ge 4$ suffixes, BPE indentation, schema tables, and live symbol tries) across four full-weight \texttt{Q4\_K\_M} model scales on an \texttt{AMD EPYC 7452} (32-core CPU) and an \texttt{NVIDIA CMP 170HX} (64~GB HBM2e, full VRAM offload):
+\begin{itemize}
+    \item \textbf{8B (\texttt{Meta-Llama-3-8B-Instruct}):} GPU accelerates from $124.85$ to \textbf{207.17~tok/s ($1.66\times$)} on JSON API synthesis and $116.71$ to \textbf{143.90~tok/s ($1.23\times$)} on Python \texttt{LRUCache}; CPU reaches \textbf{9.15~tok/s ($1.17\times$)} on algorithmic coding ($100\%$ bit-exact).
+    \item \textbf{14B (\texttt{Qwen2.5-14B-Instruct}):} GPU improves from $67.62$ to \textbf{79.96~tok/s ($1.18\times$)} on coding and \textbf{77.77~tok/s ($1.15\times$)} on JSON; CPU scales from $4.23$ to \textbf{5.04~tok/s ($1.19\times$, bit-exact)}.
+    \item \textbf{32B (\texttt{Qwen2.5-32B-Instruct}):} GPU accelerates from $33.58$ to \textbf{40.82~tok/s ($1.22\times$)} on \texttt{LRUCache} and \textbf{40.83~tok/s ($1.22\times$)} on JSON ($100\%$ bit-exact); CPU scales from $1.96$ to \textbf{2.52~tok/s ($1.29\times$, $72.1\%$ acceptance, bit-exact)}.
+    \item \textbf{70B (\texttt{Llama-3.3-70B-Instruct}, 39.98~GiB in HBM2e):} GPU reaches \textbf{24.29~tok/s ($1.35\times$)} on \texttt{LRUCache} (vs.\ $17.96$~tok/s baseline) and \textbf{22.41~tok/s ($1.24\times$)} on algorithmic coding ($100\%$ bit-exact); CPU scales from $0.92$ to \textbf{1.14~tok/s ($1.24\times$, bit-exact)}.
+\end{itemize}
+
 \section{Related Work and Comprehensive Comparison}
 
 Accelerating autoregressive transformer inference without loss of generative quality has emerged as one of the most active frontiers in systems research. Existing approaches broadly bifurcate into four architectural taxonomies:

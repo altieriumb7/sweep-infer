@@ -615,21 +615,28 @@ class SweepEngine:
                     # Speculative multi-token wavefront (both T=0 greedy bit-exact and T>0 lossless)
                     draft_tokens: List[int] = []
                     eff_draft_cap = k_ctrl.current_budget() if use_adaptive_k else (self.wavefront_k - 1)
+                    full_gate = (H_local < self.entropy_threshold and margin >= self.margin_threshold)
+                    mod_h_cap = 1.00 if self.n_gpu_layers > 0 else 1.35
+                    moderate_gate = (not full_gate) and (H_local < mod_h_cap)
                     gate_open = (
                         can_speculate
                         and eff_draft_cap > 0
-                        and H_local < self.entropy_threshold
-                        and margin >= self.margin_threshold
+                        and (full_gate or moderate_gate)
                         and (generated + 2 <= max_tokens)
                         and (curr_pos + 2 < self.n_ctx)
                     )
                     if gate_open:
                         budget = min(
-                            eff_draft_cap,
+                            eff_draft_cap if full_gate else min(eff_draft_cap, 3),
                             max_tokens - generated - 1,
                             self.n_ctx - curr_pos - 2,
                         )
-                        draft_tokens = router.project_wavefront(next_token, budget, self._is_eog)
+                        draft_tokens = router.project_wavefront(
+                            next_token,
+                            budget,
+                            self._is_eog,
+                            strict_only=moderate_gate,
+                        )
 
                     batch.token[0] = next_token
                     batch.pos[0] = curr_pos

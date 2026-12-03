@@ -830,6 +830,7 @@ class AdaptiveWavefrontRouter:
         next_token: int,
         max_draft: int,
         is_eog_fn: Callable[[int], bool],
+        strict_only: bool = False,
     ) -> List[int]:
         """Projects up to max_draft speculative tokens with confidence-calibrated horizons."""
         if max_draft <= 0:
@@ -888,22 +889,23 @@ class AdaptiveWavefrontRouter:
                         continue
 
             # 3. Medium/short exact suffix in generated history (order 3 -> 2, guarded against ws L=2)
-            cand, mlen = self.gen_index.query_suffix(
-                sim,
-                min_order=2,
-                tok_str_fn=self._tok_text,
-                forbid_ws_o2=sim_state.in_code,
-            )
-            if cand >= 0 and not is_eog_fn(cand):
-                if mlen == 2 and len(draft) == 0:
-                    allowed_max = min(allowed_max, 3)
-                draft.append(cand)
-                sim.append(cand)
-                full_sim.append(cand)
-                p = self._tok_text(cand)
-                if p:
-                    sim_state.update(p)
-                continue
+            if not strict_only:
+                cand, mlen = self.gen_index.query_suffix(
+                    sim,
+                    min_order=2,
+                    tok_str_fn=self._tok_text,
+                    forbid_ws_o2=sim_state.in_code,
+                )
+                if cand >= 0 and not is_eog_fn(cand):
+                    if mlen == 2 and len(draft) == 0:
+                        allowed_max = min(allowed_max, 3)
+                    draft.append(cand)
+                    sim.append(cand)
+                    full_sim.append(cand)
+                    p = self._tok_text(cand)
+                    if p:
+                        sim_state.update(p)
+                    continue
 
             # 4. Clean prompt code-signature & JSON/tool schema table
             if (sim_state.in_code or self._schema_active) and not sim_state.in_think and self.prompt_code_table:
@@ -923,19 +925,20 @@ class AdaptiveWavefrontRouter:
                         continue
 
             # 5. Raw prompt suffix lookup (L >= 4 in code mode, L >= 2 outside code mode)
-            p_min_order = 4 if sim_state.in_code else 2
-            pcand, pmlen = self.prompt_index.query_suffix(full_sim, min_order=p_min_order)
-            if pcand >= 0 and not is_eog_fn(pcand):
-                if not (sim_state.in_code and self._is_glue_token(pcand)):
-                    if pmlen == 2 and len(draft) == 0:
-                        allowed_max = min(allowed_max, 3)
-                    draft.append(pcand)
-                    sim.append(pcand)
-                    full_sim.append(pcand)
-                    p = self._tok_text(pcand)
-                    if p:
-                        sim_state.update(p)
-                    continue
+            if not strict_only:
+                p_min_order = 4 if sim_state.in_code else 2
+                pcand, pmlen = self.prompt_index.query_suffix(full_sim, min_order=p_min_order)
+                if pcand >= 0 and not is_eog_fn(pcand):
+                    if not (sim_state.in_code and self._is_glue_token(pcand)):
+                        if pmlen == 2 and len(draft) == 0:
+                            allowed_max = min(allowed_max, 3)
+                        draft.append(pcand)
+                        sim.append(pcand)
+                        full_sim.append(pcand)
+                        p = self._tok_text(pcand)
+                        if p:
+                            sim_state.update(p)
+                        continue
 
             # 6. Unique live compound-symbol completion (e.g. ' LR' -> 'UCache', ' merge' -> '_intervals')
             if sim_state.in_code:
@@ -955,7 +958,7 @@ class AdaptiveWavefrontRouter:
                         continue
 
             # 7. Structural Skip-1 Template Matching in code mode
-            if sim_state.in_code and len(sim) >= 4:
+            if (not strict_only) and sim_state.in_code and len(sim) >= 4:
                 scand = self.gen_index.query_skip1(sim, self._tok_text)
                 if scand >= 0 and not is_eog_fn(scand):
                     draft.append(scand)
@@ -969,7 +972,7 @@ class AdaptiveWavefrontRouter:
                     continue
 
             # 8. Pre-tokenized multi-language code idiom trie (high-confidence intra-idiom)
-            if sim_state.in_code and self.pattern_bank is not None and len(draft) < min(allowed_max, 3):
+            if (not strict_only) and sim_state.in_code and self.pattern_bank is not None and len(draft) < min(allowed_max, 3):
                 cont = self.pattern_bank.query(sim)
                 if cont:
                     for pt in cont:
@@ -986,7 +989,7 @@ class AdaptiveWavefrontRouter:
                         continue
 
             # 9. Conservative order-1 fallback ONLY outside code mode
-            if (not sim_state.in_code) and len(draft) < min(allowed_max, 2):
+            if (not strict_only) and (not sim_state.in_code) and len(draft) < min(allowed_max, 2):
                 o1cand = self.gen_index.query_order1(sim[-1], min_count=3, min_ratio=0.80)
                 if o1cand >= 0 and not is_eog_fn(o1cand):
                     draft.append(o1cand)

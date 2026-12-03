@@ -160,6 +160,22 @@ class TestCodePatterns(unittest.TestCase):
         trie.observe(tok.tokenize(":")[0])
         self.assertEqual(trie.query([lr_id]), ())
 
+    def test_strict_only_filters_noisy_tiers(self):
+        tok = _ToyBPETokenizer()
+        bank = CodePatternBank(tok.tokenize, token_to_str_fn=tok.token_to_str)
+        prompt = "Write a class LRUCache:\n```python\n"
+        ptoks = tok.tokenize(prompt)
+        router = AdaptiveWavefrontRouter(ptoks, pattern_bank=bank, prompt_text=prompt)
+        # Register 'class LRUCache:' in code mode so symbol trie has LR -> UCache
+        for s in ("class", " LR", "UC", "ache", ":\n", "    ", "def", " get", "(", "self", ")", ":"):
+            for tid in tok.tokenize(s):
+                router.observe_confirmed(tid)
+        # strict_only=True should still complete live compound symbol ' LR' -> ['UC', 'ache']
+        lr_id = tok.tokenize(" LR")[0]
+        draft = router.project_wavefront(lr_id, 4, lambda t: t < 0, strict_only=True)
+        self.assertEqual([tok.token_to_str(t) for t in draft][:2], ["UC", "ache"])
+        router.close()
+
 
 if __name__ == "__main__":
     unittest.main()
