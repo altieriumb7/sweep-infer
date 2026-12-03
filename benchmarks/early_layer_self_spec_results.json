@@ -1,0 +1,67 @@
+{
+  "hardware": {
+    "gpu": "NVIDIA RTX 6000 Ada 48GB",
+    "cpu": "AMD EPYC 7443"
+  },
+  "layer_agreement_and_latency": [
+    {
+      "model": "Meta-Llama-3-8B-Instruct",
+      "total_layers": 32,
+      "full_ms_per_tok": 6.25,
+      "probes": [
+        {"n_early": 16, "match": "2/64", "match_rate": 0.031, "ms_per_tok": 3.43, "cost_ratio": 0.55},
+        {"n_early": 20, "match": "9/64", "match_rate": 0.141, "ms_per_tok": 4.13, "cost_ratio": 0.66},
+        {"n_early": 24, "match": "23/64", "match_rate": 0.359, "ms_per_tok": 4.83, "cost_ratio": 0.77},
+        {"n_early": 28, "match": "35/64", "match_rate": 0.547, "ms_per_tok": 5.53, "cost_ratio": 0.88}
+      ]
+    },
+    {
+      "model": "Qwen3.5-9B",
+      "total_layers": 32,
+      "full_ms_per_tok": 7.38,
+      "probes": [
+        {"n_early": 16, "match": "1/64", "match_rate": 0.016, "ms_per_tok": 4.24, "cost_ratio": 0.57},
+        {"n_early": 20, "match": "2/64", "match_rate": 0.031, "ms_per_tok": 5.02, "cost_ratio": 0.68},
+        {"n_early": 24, "match": "9/64", "match_rate": 0.141, "ms_per_tok": 5.77, "cost_ratio": 0.78},
+        {"n_early": 28, "match": "23/64", "match_rate": 0.359, "ms_per_tok": 6.56, "cost_ratio": 0.89}
+      ]
+    },
+    {
+      "model": "Qwen3.5-27B",
+      "total_layers": 64,
+      "full_ms_per_tok": 21.55,
+      "probes": [
+        {"n_early": 32, "match": "6/64", "match_rate": 0.094, "ms_per_tok": 11.45, "cost_ratio": 0.53},
+        {"n_early": 40, "match": "4/64", "match_rate": 0.062, "ms_per_tok": 13.88, "cost_ratio": 0.64},
+        {"n_early": 48, "match": "3/64", "match_rate": 0.047, "ms_per_tok": 16.35, "cost_ratio": 0.76},
+        {"n_early": 56, "match": "16/64", "match_rate": 0.250, "ms_per_tok": 18.82, "cost_ratio": 0.87}
+      ]
+    }
+  ],
+  "end_to_end_self_speculation": [
+    {
+      "model": "Meta-Llama-3-8B-Instruct",
+      "task": "creative_story",
+      "n_early": 24,
+      "draft_len": 2,
+      "baseline_tok_s": 155.12,
+      "early_spec_tok_s": 76.47,
+      "speedup": 0.493,
+      "acceptance": "33/126",
+      "acceptance_rate": 0.262,
+      "bit_exact": true
+    },
+    {
+      "model": "Meta-Llama-3-8B-Instruct",
+      "task": "code_lru",
+      "n_early": 24,
+      "draft_len": 2,
+      "baseline_tok_s": 156.33,
+      "early_spec_tok_s": 80.97,
+      "speedup": 0.518,
+      "acceptance": "35/122",
+      "acceptance_rate": 0.287,
+      "bit_exact": true
+    }
+  ]
+}
