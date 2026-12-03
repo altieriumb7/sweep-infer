@@ -1,0 +1,127 @@
+{
+  "hardware": {
+    "gpu": "NVIDIA RTX 6000 Ada 48GB"
+  },
+  "results": [
+    {
+      "model": "Qwen3.5-9B",
+      "task": "creative_story",
+      "max_tokens": 320,
+      "k1_tok_s": 128.67,
+      "k1_sweeps": 320,
+      "k1_acc": 0.0,
+      "k6_tok_s": 134.52,
+      "k6_sweeps": 274,
+      "k6_acc": 0.4946,
+      "speedup": 1.045
+    },
+    {
+      "model": "Qwen3.5-9B",
+      "task": "creative_dialogue",
+      "max_tokens": 320,
+      "k1_tok_s": 127.62,
+      "k1_sweeps": 320,
+      "k1_acc": 0.0,
+      "k6_tok_s": 122.88,
+      "k6_sweeps": 315,
+      "k6_acc": 0.1282,
+      "speedup": 0.963
+    },
+    {
+      "model": "Qwen3.5-9B",
+      "task": "mixed_essay_code",
+      "max_tokens": 384,
+      "k1_tok_s": 129.96,
+      "k1_sweeps": 384,
+      "k1_acc": 0.0,
+      "k6_tok_s": 128.95,
+      "k6_sweeps": 356,
+      "k6_acc": 0.3333,
+      "speedup": 0.992
+    },
+    {
+      "model": "Qwen3.5-9B",
+      "task": "code_lru",
+      "max_tokens": 512,
+      "k1_tok_s": 130.15,
+      "k1_sweeps": 512,
+      "k1_acc": 0.0,
+      "k6_tok_s": 144.8,
+      "k6_sweeps": 384,
+      "k6_acc": 0.4281,
+      "speedup": 1.113
+    },
+    {
+      "model": "Qwen3.5-9B",
+      "task": "creative_think",
+      "max_tokens": 512,
+      "k1_tok_s": 130.11,
+      "k1_sweeps": 512,
+      "k1_acc": 0.0,
+      "k6_tok_s": 125.0,
+      "k6_sweeps": 504,
+      "k6_acc": 0.1379,
+      "speedup": 0.961
+    },
+    {
+      "model": "Qwen3.5-27B",
+      "task": "creative_story",
+      "max_tokens": 320,
+      "k1_tok_s": 45.84,
+      "k1_sweeps": 320,
+      "k1_acc": 0.0,
+      "k6_tok_s": 47.9,
+      "k6_sweeps": 284,
+      "k6_acc": 0.3564,
+      "speedup": 1.045
+    },
+    {
+      "model": "Qwen3.5-27B",
+      "task": "creative_dialogue",
+      "max_tokens": 320,
+      "k1_tok_s": 45.71,
+      "k1_sweeps": 320,
+      "k1_acc": 0.0,
+      "k6_tok_s": 49.86,
+      "k6_sweeps": 273,
+      "k6_acc": 0.5341,
+      "speedup": 1.091
+    },
+    {
+      "model": "Qwen3.5-27B",
+      "task": "mixed_essay_code",
+      "max_tokens": 384,
+      "k1_tok_s": 45.85,
+      "k1_sweeps": 384,
+      "k1_acc": 0.0,
+      "k6_tok_s": 45.6,
+      "k6_sweeps": 367,
+      "k6_acc": 0.2833,
+      "speedup": 0.995
+    },
+    {
+      "model": "Qwen3.5-27B",
+      "task": "code_lru",
+      "max_tokens": 512,
+      "k1_tok_s": 45.91,
+      "k1_sweeps": 512,
+      "k1_acc": 0.0,
+      "k6_tok_s": 52.94,
+      "k6_sweeps": 393,
+      "k6_acc": 0.402,
+      "speedup": 1.153
+    },
+    {
+      "model": "Qwen3.5-27B",
+      "task": "creative_think",
+      "max_tokens": 512,
+      "k1_tok_s": 45.87,
+      "k1_sweeps": 512,
+      "k1_acc": 0.0,
+      "k6_tok_s": 47.91,
+      "k6_sweeps": 457,
+      "k6_acc": 0.3374,
+      "speedup": 1.044
+    }
+  ]
+}

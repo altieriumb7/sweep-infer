@@ -624,13 +624,12 @@ class SweepEngine:
                     eff_draft_cap = k_ctrl.current_budget() if use_adaptive_k else (self.wavefront_k - 1)
                     hybrid_gpu = self.is_hybrid_recurrent and self.n_gpu_layers > 0
                     in_think = router.code_state.in_think
-                    base_mod_cap = (0.75 if hybrid_gpu else 1.00) if self.n_gpu_layers > 0 else 1.35
+                    base_mod_cap = (0.85 if hybrid_gpu else 1.00) if self.n_gpu_layers > 0 else 1.35
                     eff_h_thr, eff_mod_cap, eff_draft_cap = traj_ctrl.gate_adjustments(
                         self.entropy_threshold, base_mod_cap, eff_draft_cap
                     )
                     if hybrid_gpu and in_think:
-                        eff_h_thr = min(eff_h_thr, 0.45)
-                        eff_mod_cap = eff_h_thr  # Disable moderate_gate inside <think> on hybrid GPU
+                        eff_h_thr = min(eff_h_thr, 0.50)
                     full_gate = (H_local < eff_h_thr and margin >= self.margin_threshold)
                     moderate_gate = (not full_gate) and (H_local < eff_mod_cap)
                     gate_open = (

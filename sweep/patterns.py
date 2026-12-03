@@ -372,6 +372,82 @@ class _LiveSymbolTrie:
         return ()
 
 
+class _LiveEntityTrie:
+    """Tracks multi-token capitalized entities (e.g. 'Dr. Elena Vance') and hyphenated compounds."""
+
+    def __init__(self, tok_str_fn: Callable[[int], str]):
+        self._tok_str = tok_str_fn
+        self._pending: List[int] = []
+        self._map1: Dict[int, Optional[Tuple[int, ...]]] = {}
+        self._map2: Dict[Tuple[int, int], Optional[Tuple[int, ...]]] = {}
+
+    def _register(self, toks: List[int]) -> None:
+        if len(toks) < 2 or len(toks) > 6:
+            return
+        full = "".join(self._tok_str(t) for t in toks).strip()
+        if len(full) < 6:
+            return
+        t0 = toks[0]
+        s0 = self._tok_str(t0).strip()
+        cont1 = tuple(toks[1:])
+        if len(s0) >= 2:
+            if t0 not in self._map1:
+                self._map1[t0] = cont1
+            elif self._map1[t0] != cont1:
+                self._map1[t0] = None
+        if len(toks) >= 3:
+            k2 = (toks[0], toks[1])
+            cont2 = tuple(toks[2:])
+            if k2 not in self._map2:
+                self._map2[k2] = cont2
+            elif self._map2[k2] != cont2:
+                self._map2[k2] = None
+
+    def _flush(self) -> None:
+        if len(self._pending) >= 2:
+            self._register(self._pending)
+        self._pending = []
+
+    def observe(self, tok: int) -> None:
+        s = self._tok_str(tok)
+        if not s:
+            self._flush()
+            return
+        st = s.strip()
+        if not st or "\n" in s:
+            self._flush()
+            return
+        # Title/Name word or hyphenated segment
+        is_cap = st[0].isupper() and any(c.isalpha() for c in st)
+        is_hyphen_part = st.startswith("-") or (self._pending and self._tok_str(self._pending[-1]).endswith("-"))
+        is_subword = (not s[0].isspace()) and st.isalpha() and bool(self._pending)
+        if is_cap or is_hyphen_part or is_subword:
+            self._pending.append(tok)
+            if len(self._pending) >= 6:
+                self._flush()
+        else:
+            self._flush()
+
+    def seed_tokens(self, toks: List[int]) -> None:
+        saved = self._pending
+        self._pending = []
+        for t in toks:
+            self.observe(int(t))
+        self._flush()
+        self._pending = saved
+
+    def query(self, seq: List[int]) -> Tuple[int, ...]:
+        if len(seq) >= 2:
+            hit2 = self._map2.get((seq[-2], seq[-1]))
+            if hit2:
+                return hit2
+        if len(seq) >= 1:
+            hit1 = self._map1.get(seq[-1])
+            if hit1:
+                return hit1
+        return ()
+
+
 class CodePatternBank:
     """Model-specific pre-tokenized idiom trie and BPE indentation table."""
 
@@ -798,6 +874,7 @@ class AdaptiveWavefrontRouter:
         self.gen_index = _SuffixIndex()
         self.prompt_index = _SuffixIndex()
         self.symbol_trie = _LiveSymbolTrie(self._tok_text)
+        self.entity_trie = _LiveEntityTrie(self._tok_text)
         self.prompt_code_table: Dict[Tuple[int, ...], Tuple[int, ...]] = {}
         self._schema_active: bool = structured_schema is not None
 
@@ -831,6 +908,8 @@ class AdaptiveWavefrontRouter:
         self.history: List[int] = [int(t) for t in prompt_tokens]
         for tok in self.history:
             self.prompt_index.append(tok)
+        self.symbol_trie.seed_tokens(self.history)
+        self.entity_trie.seed_tokens(self.history)
 
     def _tok_text(self, tok: int) -> str:
         if self.pattern_bank is not None:
@@ -849,6 +928,7 @@ class AdaptiveWavefrontRouter:
         self.gen_index.append(tok)
         self.history.append(tok)
         self.symbol_trie.observe(tok)
+        self.entity_trie.observe(tok)
         piece = self._tok_text(tok)
         if piece:
             self.code_state.update(piece)
@@ -986,25 +1066,24 @@ class AdaptiveWavefrontRouter:
                             sim_state.update(p)
                         continue
 
-            # 6. Unique live compound-symbol completion (e.g. ' LR' -> 'UCache', ' merge' -> '_intervals')
-            if sim_state.in_code:
-                scont = self.symbol_trie.query(sim)
-                if scont:
-                    for st in scont:
-                        if len(draft) >= allowed_max or is_eog_fn(st):
-                            break
-                        draft.append(st)
-                        sim.append(st)
-                        full_sim.append(st)
-                        p = self._tok_text(st)
-                        if p:
-                            sim_state.update(p)
-                        added = True
-                    if added:
-                        continue
+            # 6. Unique live compound-symbol & narrative entity completion
+            scont = self.symbol_trie.query(sim) or self.entity_trie.query(sim)
+            if scont:
+                for st in scont:
+                    if len(draft) >= allowed_max or is_eog_fn(st):
+                        break
+                    draft.append(st)
+                    sim.append(st)
+                    full_sim.append(st)
+                    p = self._tok_text(st)
+                    if p:
+                        sim_state.update(p)
+                    added = True
+                if added:
+                    continue
 
-            # 7. Structural Skip-1 Template Matching in code mode
-            if (not strict_only) and sim_state.in_code and len(sim) >= 4:
+            # 7. Structural Skip-1 Template Matching (code and recurring dialogue/prose patterns)
+            if (not strict_only) and len(sim) >= 4:
                 scand = self.gen_index.query_skip1(sim, self._tok_text)
                 if scand >= 0 and not is_eog_fn(scand):
                     draft.append(scand)

@@ -197,6 +197,14 @@ class TestCodePatterns(unittest.TestCase):
         self.assertLess(h_thr2, 0.55)
         self.assertLessEqual(budget2, 2)
 
+    def test_live_entity_trie_narrative_completion(self):
+        from sweep.patterns import _LiveEntityTrie
+        pieces = {1: "Dr.", 2: " Elena", 3: " Vance", 4: " entered", 5: " the", 6: " room"}
+        trie = _LiveEntityTrie(lambda tid: pieces.get(tid, ""))
+        trie.seed_tokens([1, 2, 3, 4, 5, 6])
+        self.assertEqual(trie.query([1]), (2, 3))
+        self.assertEqual(trie.query([1, 2]), (3,))
+
 
 if __name__ == "__main__":
     unittest.main()
