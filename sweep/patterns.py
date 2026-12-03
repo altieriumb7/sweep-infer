@@ -14,6 +14,7 @@ Zero-VRAM, model-agnostic speculative router combining:
 5. Context-Tokenized Multi-Language Code Idiom Trie & Structural Skip-1 Templates.
 """
 
+import math
 import re
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -253,6 +254,51 @@ class AdaptiveKController:
         if proposed > 0:
             ratio = accepted / float(proposed)
             self.alpha_ema = self.ema_decay * self.alpha_ema + (1.0 - self.ema_decay) * ratio
+
+
+class EntropyTrajectoryController:
+    """
+    Tracks temporal entropy derivative (dH = H_t - H_{t-1}) and confirmed-token
+    surprisal loss (-log2 p) to anticipate converging vs. diverging regimes.
+    """
+
+    def __init__(self, ema_decay: float = 0.70):
+        self.ema_decay = float(ema_decay)
+        self.prev_h: Optional[float] = None
+        self.dh_ema: float = 0.0
+        self.loss_ema: float = 0.5
+        self.steps: int = 0
+
+    def observe(self, entropy_bits: float, token_prob: Optional[float] = None) -> None:
+        h = float(entropy_bits)
+        if self.prev_h is not None:
+            dh = h - self.prev_h
+            self.dh_ema = self.ema_decay * self.dh_ema + (1.0 - self.ema_decay) * dh
+        self.prev_h = h
+        if token_prob is not None and token_prob > 0.0:
+            surprisal = -math.log2(max(float(token_prob), 1e-12))
+            self.loss_ema = self.ema_decay * self.loss_ema + (1.0 - self.ema_decay) * surprisal
+        self.steps += 1
+
+    def gate_adjustments(
+        self,
+        base_h_thr: float,
+        base_mod_cap: float,
+        base_budget: int,
+    ) -> Tuple[float, float, int]:
+        """Returns (effective_h_thr, effective_mod_cap, adjusted_budget)."""
+        if self.steps < 2 or base_budget <= 0:
+            return base_h_thr, base_mod_cap, base_budget
+
+        # Converging regime (entropy dropping + low surprisal): open earlier
+        if self.dh_ema < -0.10 and self.loss_ema < 1.20:
+            return base_h_thr + 0.25, base_mod_cap + 0.25, base_budget
+
+        # Diverging creative bifurcation (entropy rising + high surprisal): throttle early
+        if self.dh_ema > 0.18 or self.loss_ema > 2.20:
+            return max(0.35, base_h_thr - 0.15), max(base_h_thr, base_mod_cap - 0.20), min(base_budget, 2)
+
+        return base_h_thr, base_mod_cap, base_budget
 
 
 class _LiveSymbolTrie:

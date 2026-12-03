@@ -176,6 +176,27 @@ class TestCodePatterns(unittest.TestCase):
         self.assertEqual([tok.token_to_str(t) for t in draft][:2], ["UC", "ache"])
         router.close()
 
+    def test_entropy_trajectory_controller(self):
+        from sweep.patterns import EntropyTrajectoryController
+        ctrl = EntropyTrajectoryController()
+        # Converging regime: entropy drops from 2.2 -> 1.0 -> 0.4, high prob -> low surprisal
+        ctrl.observe(2.2, 0.45)
+        ctrl.observe(1.0, 0.75)
+        ctrl.observe(0.4, 0.90)
+        h_thr, mod_cap, budget = ctrl.gate_adjustments(0.55, 1.00, 5)
+        self.assertGreater(h_thr, 0.55)
+        self.assertGreater(mod_cap, 1.00)
+        self.assertEqual(budget, 5)
+
+        # Diverging creative regime: entropy climbs -> throttles horizon
+        ctrl2 = EntropyTrajectoryController()
+        ctrl2.observe(0.3, 0.92)
+        ctrl2.observe(1.4, 0.35)
+        ctrl2.observe(2.6, 0.15)
+        h_thr2, mod_cap2, budget2 = ctrl2.gate_adjustments(0.55, 1.00, 5)
+        self.assertLess(h_thr2, 0.55)
+        self.assertLessEqual(budget2, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

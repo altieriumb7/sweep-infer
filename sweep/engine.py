@@ -25,7 +25,12 @@ from .models import (
     read_gguf_metadata,
     resolve_model_path,
 )
-from .patterns import AdaptiveKController, AdaptiveWavefrontRouter, CodePatternBank
+from .patterns import (
+    AdaptiveKController,
+    AdaptiveWavefrontRouter,
+    CodePatternBank,
+    EntropyTrajectoryController,
+)
 
 
 def speculative_sample_step(
@@ -559,6 +564,7 @@ class SweepEngine:
                 structured_schema=structured_schema,
             )
             k_ctrl = AdaptiveKController(self.wavefront_k)
+            traj_ctrl = EntropyTrajectoryController()
             utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
             rng = np.random.default_rng(seed) if temperature > 0.0 else None
             if self.is_hybrid_recurrent:
@@ -599,6 +605,7 @@ class SweepEngine:
 
                 l_ptr = self.libllama.llama_get_logits(ctx)
                 idx, p, H_local, margin = self._compute_entropy(l_ptr, 5)
+                traj_ctrl.observe(H_local, float(p[0]) if len(p) > 0 else None)
                 if temperature > 0.0:
                     next_token, _ = speculative_sample_step(self._target_probs(l_ptr, temperature, top_p), None, rng)
                 else:
@@ -615,9 +622,12 @@ class SweepEngine:
                     # Speculative multi-token wavefront (both T=0 greedy bit-exact and T>0 lossless)
                     draft_tokens: List[int] = []
                     eff_draft_cap = k_ctrl.current_budget() if use_adaptive_k else (self.wavefront_k - 1)
-                    full_gate = (H_local < self.entropy_threshold and margin >= self.margin_threshold)
-                    mod_h_cap = 1.00 if self.n_gpu_layers > 0 else 1.35
-                    moderate_gate = (not full_gate) and (H_local < mod_h_cap)
+                    base_mod_cap = 1.00 if self.n_gpu_layers > 0 else 1.35
+                    eff_h_thr, eff_mod_cap, eff_draft_cap = traj_ctrl.gate_adjustments(
+                        self.entropy_threshold, base_mod_cap, eff_draft_cap
+                    )
+                    full_gate = (H_local < eff_h_thr and margin >= self.margin_threshold)
+                    moderate_gate = (not full_gate) and (H_local < eff_mod_cap)
                     gate_open = (
                         can_speculate
                         and eff_draft_cap > 0
@@ -673,7 +683,8 @@ class SweepEngine:
 
                     for j in range(len(draft_tokens) + 1):
                         lj_ptr = self.libllama.llama_get_logits_ith(ctx, j)
-                        idxj, _, Hj, mj = self._compute_entropy(lj_ptr, 5)
+                        idxj, pj, Hj, mj = self._compute_entropy(lj_ptr, 5)
+                        traj_ctrl.observe(Hj, float(pj[0]) if len(pj) > 0 else None)
                         draft_cand = draft_tokens[j] if (j < len(draft_tokens) and generated < max_tokens) else None
 
                         if temperature > 0.0:
