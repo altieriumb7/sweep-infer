@@ -51,8 +51,15 @@
   #include <arm_neon.h>
   #define SWEEP_HAS_NEON 1
   #if defined(__ARM_FEATURE_CRC32)
-    #include <arm_acle.h>
-    #define SWEEP_HAS_ARM_CRC32 1
+    #if defined(__has_include)
+      #if __has_include(<arm_acle.h>)
+        #include <arm_acle.h>
+        #define SWEEP_HAS_ARM_CRC32 1
+      #endif
+    #elif defined(__GNUC__) && !defined(__clang__)
+      #include <arm_acle.h>
+      #define SWEEP_HAS_ARM_CRC32 1
+    #endif
   #endif
 #endif
 

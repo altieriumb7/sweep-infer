@@ -3,7 +3,7 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 import torch.nn as nn
 from synaptic_fold.engine import InPlaceReservoirCache
 from synaptic_fold.reservoir import GlobalSynapticPool
