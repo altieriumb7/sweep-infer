@@ -533,7 +533,7 @@ class SweepEngine:
                 prompt_tokens = prompt_tokens[-(self.n_ctx - 8):]
 
             has_rs_api = hasattr(self.libllama, "llama_n_rs_seq")
-            req_rs_seq = max(self.wavefront_k, 8) if (self.is_hybrid_recurrent and self.wavefront_k > 1 and has_rs_api) else 0
+            req_rs_seq = max(self.wavefront_k, 4) if (self.is_hybrid_recurrent and self.wavefront_k > 1 and has_rs_api) else 0
             use_reuse = self.reuse_kv if reuse_kv is None else bool(reuse_kv)
             use_adaptive_k = self.adaptive_k if adaptive_k is None else bool(adaptive_k)
 
@@ -566,7 +566,10 @@ class SweepEngine:
                 extra_text=code_context or "",
                 structured_schema=structured_schema,
             )
-            k_ctrl = AdaptiveKController(self.wavefront_k)
+            k_ctrl = AdaptiveKController(
+                self.wavefront_k,
+                hybrid_gpu=(self.is_hybrid_recurrent and self.n_gpu_layers > 0),
+            )
             traj_ctrl = EntropyTrajectoryController()
             utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
             rng = np.random.default_rng(seed) if temperature > 0.0 else None

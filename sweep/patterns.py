@@ -279,10 +279,11 @@ class AdaptiveKController:
     to maximize net speedup and avoid verification waste on noisy turns.
     """
 
-    def __init__(self, max_k: int, warmup_sweeps: int = 2, ema_decay: float = 0.85):
+    def __init__(self, max_k: int, warmup_sweeps: int = 2, ema_decay: float = 0.85, hybrid_gpu: bool = False):
         self.max_draft = max(0, int(max_k) - 1)
         self.warmup_sweeps = max(0, int(warmup_sweeps))
         self.ema_decay = float(ema_decay)
+        self.hybrid_gpu = bool(hybrid_gpu)
         self.sweeps = 0
         self.alpha_ema = 0.50
 
@@ -290,6 +291,14 @@ class AdaptiveKController:
         if self.max_draft <= 0:
             return 0
         if self.sweeps < self.warmup_sweeps:
+            return self.max_draft
+        if self.hybrid_gpu:
+            if self.alpha_ema < 0.32:
+                return 1
+            if self.alpha_ema < 0.50:
+                return min(self.max_draft, 2)
+            if self.alpha_ema < 0.70:
+                return min(self.max_draft, 3)
             return self.max_draft
         if self.alpha_ema < 0.20:
             return 1
