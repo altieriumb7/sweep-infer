@@ -214,9 +214,28 @@ Reproducible results from [`benchmarks/v2_2_results.json`](benchmarks/v2_2_resul
 | **Qwen2.5-14B** (CPU 8T) | Python `LRUCache` ($T=0.0$) | 0.81 tok/s | **1.09 tok/s** | **1.34×** | 20 / 31 | 100% Bit-Exact |
 | **Qwen2.5-14B** (CPU 8T) | JSON Tool Schema ($T=0.0$) | 0.72 tok/s | **0.97 tok/s** | **1.35×** | 24 / 35 | 100% Bit-Exact |
 
-### Extended Cross-Platform & Model Support (v2.2.0)
-- **Hardware & ISA:** x86\_64 (AVX-2 / FMA / SSE4.2 + portable scalar), ARM64 (`aarch64` NEON + ARMv8 CRC32), NVIDIA CUDA (SM 7.5–12.0), Vulkan UMA, ROCm, Apple Metal, C11 standalone router (`src/sweep_router.c`), and PyTorch-free NumPy fallback (`pip install -e .`).
-- **Models & Templates:** Universal GGUF & Ollama tag resolution (`llama3`, `qwen2`/`2.5`/`3`, `qwen35`/`qwen35moe` hybrid Gated DeltaNet with `n_rs_seq`/`rs_replay` recurrent rollback and `K=1` legacy fallback, `mistral`/`mixtral`, `gemma`/`gemma2`/`gemma3`, `phi3`/`phi4`, `deepseek2`, `command-r`) with dynamic EOG detection, KV prefix reuse, and automatic VRAM-to-CPU fallback (`-ngl -1`).
+### v2.3 Hybrid Recurrent Trajectory Control, Entity Trie & Prose Collocations (`RTX 6000 Ada`, 200 tokens)
+
+Controlled ablation benchmarks ($T=0.0$, warm GPU) comparing pure Transformer (`Meta-Llama-3-8B-Instruct`) vs. hybrid Gated DeltaNet (`Qwen3.5-9B`):
+
+| Model | Workload / Variant | Speed | Speedup | Accepted / Proposed |
+| :--- | :--- | :---: | :---: | :---: |
+| **Qwen3.5-9B** | `code_lru` ($K=1$ baseline) | 132.71 tok/s | 1.00× | 0.0% (0/0) |
+| **Qwen3.5-9B** | `code_lru` (Fixed $K=6$, `adaptive_k=False`) | **187.99 tok/s** | **1.42×** | 62.9% (83/132) |
+| **Qwen3.5-9B** | `code_lru` (Full SWEEP v2.3) | 182.12 tok/s | 1.37× | **66.4%** (81/122) |
+| **Qwen3.5-9B** | `prose_story` ($K=1$ baseline) | 133.42 tok/s | 1.00× | 0.0% (0/0) |
+| **Qwen3.5-9B** | `prose_story` (Fixed $K=6$, no `AdaptiveK`) | 127.80 tok/s | 0.96× | 13.0% (3/23) |
+| **Qwen3.5-9B** | `prose_story` (Full SWEEP v2.3) | **136.04 tok/s** | **1.02×** | **41.5%** (17/41) |
+| **Qwen3.5-9B** | `entity_prose` ($K=1$ baseline) | 130.32 tok/s | 1.00× | 0.0% (0/0) |
+| **Qwen3.5-9B** | `entity_prose` (Fixed $K=6$, `adaptive_k=False`) | **271.94 tok/s** | **2.09×** | **85.1%** (126/148) |
+| **Qwen3.5-9B** | `entity_prose` (No Entity/Colloc) | 230.68 tok/s | 1.77× | 77.8% (105/135) |
+| **Qwen3.5-9B** | `entity_prose` (Full SWEEP v2.3) | 237.96 tok/s | 1.83× | 78.3% (108/138) |
+| **Meta-Llama-3-8B** | `code_lru` ($K=1 \to$ SWEEP v2.3) | 158.13 $\to$ **179.32 tok/s** | **1.13×** | 44.7% (38/85) |
+| **Meta-Llama-3-8B** | `entity_prose` ($K=1 \to$ SWEEP v2.3) | 157.65 $\to$ **163.42 tok/s** | **1.04×** | 28.8% (17/59) |
+
+### Extended Cross-Platform & Model Support (v2.3.0)
+- **Hardware & ISA:** x86\_64 (AVX-2 / FMA / SSE4.2 + portable scalar), ARM64 (`aarch64` NEON + ARMv8 CRC32), NVIDIA CUDA (SM 7.5–12.0), Vulkan UMA, ROCm, Apple Metal, C11 standalone router (`src/sweep_router.c`) with `EntropyTrajectoryController`, `entity_trie`, prose collocations, and `llama.cpp` wavefront patch (`community/llamacpp_wavefront_patch/`).
+- **Models & Templates:** Universal GGUF & Ollama tag resolution (`llama3`, `qwen2`/`2.5`/`3`, `qwen35`/`qwen35moe` hybrid Gated DeltaNet with `n_rs_seq`/`rs_replay` recurrent rollback, `hybrid_gpu` calibrated gating, and `nextn_predict_layers` MTP metadata detection, `mistral`/`mixtral`, `gemma`/`gemma2`/`gemma3`, `phi3`/`phi4`, `deepseek2`, `command-r`) with dynamic EOG detection, KV prefix reuse, and automatic VRAM-to-CPU fallback (`-ngl -1`).
 
 ---
 

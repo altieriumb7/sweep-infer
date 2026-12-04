@@ -301,6 +301,48 @@ To verify that single-pass wavefront amortization scales beyond 7B/8B models wit
     \item \textbf{70B (\texttt{Llama-3.3-70B-Instruct}, 39.98~GiB in HBM2e):} GPU reaches \textbf{24.29~tok/s ($1.35\times$)} on \texttt{LRUCache} (vs.\ $17.96$~tok/s baseline) and \textbf{22.41~tok/s ($1.24\times$)} on algorithmic coding ($100\%$ bit-exact); CPU scales from $0.92$ to \textbf{1.14~tok/s ($1.24\times$, bit-exact)}.
 \end{itemize}
 
+\subsection{Aspect F: Hybrid Recurrent Gating, Trajectory Control, and Prose Collocations (v2.3)}
+
+Although pure Transformer KV-cache verification incurs near-unit cost per rejected token, hybrid Gated DeltaNet architectures like \texttt{Qwen3.5} perform sequential recurrent state updates across the verification batch alongside \texttt{rs\_replay} state checkpointing. Consequently, unthrottled speculation on high-entropy creative prose degrades throughput below the $K=1$ baseline ($0.96\times$ on \texttt{Qwen3.5-9B}). SWEEP~v2.3 resolves this architectural asymmetry across both the Python engine and the C11 library (\texttt{sweep.c}, \texttt{sweep\_router.c}, and the upstream \texttt{llama.cpp} wavefront patch) through four targeted mechanisms:
+\begin{enumerate}
+    \item \textbf{Entropy Trajectory \& Surprisal Control:} \texttt{EntropyTrajectoryController} monitors $\Delta H_t = H_t - H_{t-1}$ and an exponential moving average of token surprisal ($-\log_2 p_1$), halving $K$ during rising-entropy regimes and gating moderate-entropy speculation ($H < 0.85$ on hybrid GPU, $H < 1.00$ on Transformer GPU) via \texttt{strict\_only} structural tiers.
+    \item \textbf{Hybrid Recurrent Calibration (\texttt{hybrid\_gpu}):} For hybrid DeltaNet/SSM models offloaded to GPU, \texttt{AdaptiveKController} enforces tighter EMA acceptance thresholds ($<0.15 \to K=1$, $<0.35 \to K=2$, $<0.55 \to K=4$), suppresses $1$-token moderate-entropy drafts, disables moderate gating inside \texttt{<think>} blocks, and allocates \texttt{n\_rs\_seq} $= \max(K, 4)$.
+    \item \textbf{Live Entity Trie \& Prose Collocations:} An ambiguity-guarded \texttt{\_LiveEntityTrie} (mirrored by \texttt{entity\_trie} in C11) indexes multi-token proper nouns from prompt and output, while \texttt{\_PROSE\_COLLOCATIONS} and prose Skip-1 matching capture recurring discourse phrases outside code blocks.
+    \item \textbf{MTP Metadata Readiness:} \texttt{get\_mtp\_layers()} inspects GGUF \texttt{nextn\_predict\_layers} metadata to expose native Multi-Token Prediction heads when bundled by future \texttt{Qwen3.5} checkpoints ($0$ in current Unsloth \texttt{Q4\_K\_M} weights).
+\end{enumerate}
+
+Table~\ref{tab:v23_ablation} presents controlled 200-token ablation benchmarks ($T=0.0$, warm GPU) on an \texttt{NVIDIA RTX 6000 Ada} (48~GB) comparing \texttt{Qwen3.5-9B} and \texttt{Meta-Llama-3-8B-Instruct}. On \texttt{Qwen3.5-9B}, \texttt{AdaptiveK} combined with trajectory control reverses the creative-prose regression from $0.96\times$ ($13.0\%$ acceptance) to \textbf{1.02$\times$ ($41.5\%$ acceptance)}, while the entity trie and prose collocations lift entity-rich prose from $1.77\times$ to \textbf{1.83$\times$} (and \textbf{2.09$\times$} at fixed $K=6$). On \texttt{code\_lru}, \texttt{Qwen3.5-9B} achieves \textbf{182.12~tok/s ($1.37\times$)} with \texttt{AdaptiveK} (\textbf{187.99~tok/s, $1.42\times$} at fixed $K=6$; \textbf{157.92~tok/s} in 160-token C11 \texttt{sweep\_generate}).
+
+\begin{table}[ht]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llccc}
+\toprule
+\textbf{Model} & \textbf{Workload / Variant} & \textbf{Speed (tok/s)} & \textbf{Speedup} & \textbf{Accept (acc/prop)} \\
+\midrule
+Qwen3.5-9B & \texttt{code\_lru} ($K=1$ baseline) & 132.71 & 1.00$\times$ & 0.0\% (0/0) \\
+Qwen3.5-9B & \texttt{code\_lru} (Fixed $K=6$, no AK) & \textbf{187.99} & \textbf{1.42$\times$} & 62.9\% (83/132) \\
+Qwen3.5-9B & \texttt{code\_lru} (Full SWEEP v2.3) & 182.12 & 1.37$\times$ & \textbf{66.4\%} (81/122) \\
+\midrule
+Qwen3.5-9B & \texttt{prose\_story} ($K=1$ baseline) & 133.42 & 1.00$\times$ & 0.0\% (0/0) \\
+Qwen3.5-9B & \texttt{prose\_story} (Fixed $K=6$, no AK) & 127.80 & 0.96$\times$ & 13.0\% (3/23) \\
+Qwen3.5-9B & \texttt{prose\_story} (Full SWEEP v2.3) & \textbf{136.04} & \textbf{1.02$\times$} & \textbf{41.5\%} (17/41) \\
+\midrule
+Qwen3.5-9B & \texttt{entity\_prose} ($K=1$ baseline) & 130.32 & 1.00$\times$ & 0.0\% (0/0) \\
+Qwen3.5-9B & \texttt{entity\_prose} (Fixed $K=6$, no AK) & \textbf{271.94} & \textbf{2.09$\times$} & \textbf{85.1\%} (126/148) \\
+Qwen3.5-9B & \texttt{entity\_prose} (No Entity/Colloc) & 230.68 & 1.77$\times$ & 77.8\% (105/135) \\
+Qwen3.5-9B & \texttt{entity\_prose} (Full SWEEP v2.3) & 237.96 & 1.83$\times$ & 78.3\% (108/138) \\
+\midrule
+Llama-3-8B & \texttt{code\_lru} ($K=1 \to$ SWEEP v2.3) & 158.13 $\to$ \textbf{179.32} & \textbf{1.13$\times$} & 44.7\% (38/85) \\
+Llama-3-8B & \texttt{prose\_story} ($K=1 \to$ SWEEP v2.3) & 158.04 $\to$ 155.62 & 0.98$\times$ & 5.6\% (1/18) \\
+Llama-3-8B & \texttt{entity\_prose} ($K=1 \to$ SWEEP v2.3) & 157.65 $\to$ \textbf{163.42} & \textbf{1.04$\times$} & 28.8\% (17/59) \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Controlled 200-token Ablation on NVIDIA RTX 6000 Ada ($T=0.0$). \texttt{AdaptiveK} + Trajectory Control Eliminates Creative-Prose Regression on Hybrid \texttt{Qwen3.5-9B} ($0.96\times \to 1.02\times$), While \texttt{EntityTrie} + Collocations Boost Entity-Rich Prose ($1.77\times \to 1.83\times$).}
+\label{tab:v23_ablation}
+\end{table}
+
 \section{Related Work and Comprehensive Comparison}
 
 Accelerating autoregressive transformer inference without loss of generative quality has emerged as one of the most active frontiers in systems research. Existing approaches broadly bifurcate into four architectural taxonomies:
