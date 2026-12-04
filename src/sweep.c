@@ -474,7 +474,13 @@ SWEEP_API int32_t sweep_generate(
     float   prev_H = 10.0f, ema_surprisal = 0.5f, ema_accept = 0.5f;
     int32_t sweeps_done = 0;
     bool    has_prev_H = false;
+    bool    in_think = false;
     bool    hybrid_gpu = engine->is_hybrid_recurrent && (engine->config.n_gpu_layers > 0);
+    if (strstr(prompt, "<think>") != NULL) {
+        const char* last_open = strstr(prompt, "<think>");
+        const char* last_close = strstr(prompt, "</think>");
+        in_think = (last_close == NULL || last_open > last_close);
+    }
     float*  logits = engine->api.llama_get_logits(ctx);
     synaptic_topk_entropy_avx2(logits, engine->vocab_size, 5, top_idx, top_prob, &H_local, &margin);
 
@@ -518,7 +524,7 @@ SWEEP_API int32_t sweep_generate(
 
         float base_mod_cap = hybrid_gpu ? 0.85f : ((engine->config.n_gpu_layers > 0) ? 1.00f : 1.35f);
         bool hard_gate = (H_local < engine->config.entropy_threshold) && (margin >= engine->config.margin_threshold);
-        bool moderate_gate = (!hard_gate) && (H_local < base_mod_cap) && (delta_H <= 0.15f);
+        bool moderate_gate = (!hard_gate) && !(hybrid_gpu && in_think) && (H_local < base_mod_cap) && (delta_H <= 0.15f);
         bool gate_open = can_speculate &&
                          (router != NULL) &&
                          (cur_k > 1) &&
@@ -535,7 +541,7 @@ SWEEP_API int32_t sweep_generate(
             if (max_draft > 16) max_draft = 16;
             if (max_draft > 0) {
                 draft_len = sweep_router_project_ex(router, next_tok, draft_buf, max_draft, moderate_gate);
-                if (hybrid_gpu && moderate_gate && draft_len < 2) {
+                if (hybrid_gpu && (moderate_gate || in_think) && draft_len < 2) {
                     draft_len = 0;
                 }
             }
@@ -563,6 +569,8 @@ SWEEP_API int32_t sweep_generate(
         /* Emit confirmed next_tok */
         if (router) sweep_router_observe(router, next_tok);
         sweep_token_to_piece(engine, next_tok, piece_buf, sizeof(piece_buf));
+        if (strstr(piece_buf, "<think>") != NULL) in_think = true;
+        else if (strstr(piece_buf, "</think>") != NULL) in_think = false;
         generated++;
         if (callback && !callback(next_tok, piece_buf, user_data)) {
             stop_requested = true;
@@ -581,6 +589,8 @@ SWEEP_API int32_t sweep_generate(
                 matched++;
                 if (router) sweep_router_observe(router, pred);
                 sweep_token_to_piece(engine, pred, piece_buf, sizeof(piece_buf));
+                if (strstr(piece_buf, "<think>") != NULL) in_think = true;
+                else if (strstr(piece_buf, "</think>") != NULL) in_think = false;
                 generated++;
                 if (callback && !callback(pred, piece_buf, user_data)) {
                     stop_requested = true;
