@@ -144,6 +144,15 @@ def c_router_lib():
     lib.sweep_router_observe.argtypes = [ctypes.c_void_p, ctypes.c_int32]
     lib.sweep_router_project.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32]
     lib.sweep_router_project.restype = ctypes.c_int32
+    lib.sweep_router_project_ex.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.c_bool,
+    ]
+    lib.sweep_router_project_ex.restype = ctypes.c_int32
+    lib.sweep_router_project.restype = ctypes.c_int32
     return lib
 
 
@@ -260,3 +269,77 @@ def test_c11_router_separated_history_prevents_prose_leakage(c_router_lib):
             c_router_lib.sweep_router_free(router)
     finally:
         c_router_lib.sweep_code_bank_free(bank)
+
+
+def test_c11_router_entity_trie_and_strict_only(c_router_lib):
+    tok = _DummyBPE()
+    # Add multi-token proper entity pieces and prose collocation pieces
+    for piece in [" New", " York", " City", " on", " the", " other", " hand"]:
+        if piece not in [p for p, _ in tok._ordered]:
+            tid = tok.next_id
+            tok.next_id += 1
+            tok.pieces[tid] = piece
+            tok._ordered.append((piece, tid))
+            tok._ordered.sort(key=lambda kv: -len(kv[0]))
+
+    @TOK_CB
+    def cb_tok(_ud, text_ptr, out_ptr, max_toks):
+        ids = tok.encode(text_ptr.decode("utf-8", errors="ignore"))
+        n = min(len(ids), max_toks)
+        for i in range(n):
+            out_ptr[i] = ids[i]
+        return n
+
+    @PIECE_CB
+    def cb_piece(_ud, tid, buf_ptr, buf_cap):
+        s = tok.pieces.get(tid, "").encode("utf-8")
+        n = min(len(s), max(0, buf_cap - 1))
+        arr = (ctypes.c_char * buf_cap).from_address(buf_ptr)
+        if n > 0:
+            ctypes.memmove(buf_ptr, s, n)
+        arr[n] = b"\x00"
+        return n
+
+    @EOG_CB
+    def cb_eog(_ud, tid):
+        return tid == 0
+
+    bank = c_router_lib.sweep_code_bank_create(cb_tok, cb_piece, None)
+    assert bank
+    try:
+        prompt_str = "Travel to New York City."
+        ptoks = tok.encode(prompt_str)
+        arr = (ctypes.c_int32 * len(ptoks))(*ptoks)
+        router = c_router_lib.sweep_router_create(
+            bank, cb_tok, cb_piece, cb_eog, None, arr, len(ptoks), prompt_str.encode("utf-8")
+        )
+        assert router
+        try:
+            new_tok = tok.encode(" New")[-1]
+            york_tok = tok.encode(" York")[-1]
+            city_tok = tok.encode(" City")[-1]
+            draft = (ctypes.c_int32 * 4)()
+
+            # Standard prose mode should project " York City" from entity_trie
+            dlen = c_router_lib.sweep_router_project_ex(router, new_tok, draft, 4, False)
+            assert dlen >= 2
+            assert draft[0] == york_tok
+            assert draft[1] == city_tok
+
+            # strict_only=True must skip Tier 6 entity_trie and Tier 8 prose collocations
+            dlen_strict = c_router_lib.sweep_router_project_ex(router, new_tok, draft, 4, True)
+            assert dlen_strict == 0
+        finally:
+            c_router_lib.sweep_router_free(router)
+    finally:
+        c_router_lib.sweep_code_bank_free(bank)
+
+
+def test_mtp_metadata_detection():
+    from sweep.models import get_model_summary, get_mtp_layers
+
+    assert get_mtp_layers({"general.architecture": "qwen35"}) == 0
+    assert get_mtp_layers({"general.architecture": "qwen35", "qwen35.nextn_predict_layers": 1}) == 1
+    summary = get_model_summary({"general.architecture": "qwen35", "qwen35.nextn_predict_layers": 2})
+    assert summary["mtp_layers"] == 2
+    assert summary["has_mtp"] is True

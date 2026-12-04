@@ -69,6 +69,20 @@ SWEEP_ROUTER_API int32_t sweep_router_project(
     int32_t         max_draft
 );
 
+/*
+ * Extended projection with strict_only mode:
+ * When strict_only is true, only high-precision structural/exact tiers
+ * (long generated n-grams, prompt-code table, generated >=2-gram, prompt >=4-gram,
+ * and structural indentation/dedent) are queried, skipping heuristic fallback tiers.
+ */
+SWEEP_ROUTER_API int32_t sweep_router_project_ex(
+    sweep_router_t* router,
+    int32_t         next_token,
+    int32_t*        out_draft,
+    int32_t         max_draft,
+    bool            strict_only
+);
+
 /* Exposed for C unit verification of BPE indentation probe discovery */
 SWEEP_ROUTER_API int32_t sweep_code_bank_indent_token(const sweep_code_bank_t* bank, int32_t spaces);
 

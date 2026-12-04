@@ -70,9 +70,10 @@ EntropyGateStats compute_entropy_margin(const float * logits, int32_t n_vocab, i
         }
     }
 
-    res.argmax  = static_cast<llama_token>(top_i[0]);
-    res.entropy = static_cast<float>(H);
-    res.margin  = static_cast<float>(probs[0] - probs[1]);
+    res.argmax    = static_cast<llama_token>(top_i[0]);
+    res.entropy   = static_cast<float>(H);
+    res.margin    = static_cast<float>(probs[0] - probs[1]);
+    res.top_prob0 = static_cast<float>(probs[0]);
     return res;
 }
 
@@ -111,10 +112,14 @@ WavefrontSpeculator::WavefrontSpeculator(
     const llama_model * model,
     float entropy_threshold,
     float margin_threshold,
-    int32_t max_k
+    int32_t max_k,
+    bool is_hybrid_recurrent,
+    bool on_gpu
 ) : entropy_thr_(entropy_threshold),
     margin_thr_(margin_threshold),
-    max_k_(max_k) {
+    max_k_(max_k),
+    is_hybrid_(is_hybrid_recurrent),
+    on_gpu_(on_gpu) {
     vocab_ = model ? llama_model_get_vocab(model) : nullptr;
     n_vocab_ = vocab_ ? llama_vocab_n_tokens(vocab_) : 0;
     bank_ = sweep_code_bank_create(
@@ -143,6 +148,11 @@ void WavefrontSpeculator::begin_sequence(
         sweep_router_free(router_);
         router_ = nullptr;
     }
+    prev_H_ = 10.0f;
+    has_prev_H_ = false;
+    ema_surprisal_ = 0.5f;
+    ema_accept_ = 0.5f;
+    sweeps_done_ = 0;
     router_ = sweep_router_create(
         bank_,
         &WavefrontSpeculator::cb_tokenize,
@@ -155,17 +165,58 @@ void WavefrontSpeculator::begin_sequence(
     );
 }
 
-bool WavefrontSpeculator::gate_open(const EntropyGateStats & stats) const {
-    return router_ != nullptr &&
-           max_k_ > 1 &&
-           stats.entropy < entropy_thr_ &&
-           stats.margin >= margin_thr_;
+int32_t WavefrontSpeculator::recommended_n_rs_seq() const {
+    return (is_hybrid_ && max_k_ > 1) ? std::max<int32_t>(max_k_, 4) : 0;
+}
+
+bool WavefrontSpeculator::gate_open(const EntropyGateStats & stats, bool * out_strict_only) {
+    float delta_H = has_prev_H_ ? (stats.entropy - prev_H_) : 0.0f;
+    prev_H_ = stats.entropy;
+    has_prev_H_ = true;
+
+    const bool hybrid_gpu = is_hybrid_ && on_gpu_;
+    int32_t cur_k = max_k_;
+    if (sweeps_done_ >= 2) {
+        if (hybrid_gpu) {
+            if (ema_accept_ < 0.15f) cur_k = 1;
+            else if (ema_accept_ < 0.35f) cur_k = std::min<int32_t>(max_k_, 2);
+            else if (ema_accept_ < 0.55f) cur_k = std::min<int32_t>(max_k_, 4);
+        } else {
+            if (ema_accept_ < 0.12f) cur_k = 1;
+            else if (ema_accept_ < 0.25f) cur_k = std::min<int32_t>(max_k_, 2);
+            else if (ema_accept_ < 0.45f) cur_k = std::min<int32_t>(max_k_, 4);
+            else if (ema_accept_ < 0.65f) cur_k = std::min<int32_t>(max_k_, 6);
+        }
+    }
+    if (cur_k > 1 && ema_surprisal_ > 0.85f && delta_H > 0.20f) {
+        cur_k = std::max<int32_t>(1, cur_k / 2);
+    }
+
+    const float base_mod_cap = hybrid_gpu ? 0.85f : (on_gpu_ ? 1.00f : 1.35f);
+    const bool hard_gate = stats.entropy < entropy_thr_ && stats.margin >= margin_thr_;
+    const bool mod_gate  = !hard_gate && stats.entropy < base_mod_cap && delta_H <= 0.15f;
+    if (out_strict_only) {
+        *out_strict_only = mod_gate;
+    }
+    return router_ != nullptr && cur_k > 1 && (hard_gate || mod_gate);
+}
+
+void WavefrontSpeculator::record_sweep(int32_t matched, int32_t proposed, float top_prob0) {
+    if (proposed > 0) {
+        sweeps_done_++;
+        float rate = static_cast<float>(matched) / static_cast<float>(proposed);
+        ema_accept_ = 0.85f * ema_accept_ + 0.15f * rate;
+    }
+    float p = std::max(1e-6f, top_prob0);
+    float surp = -std::log2(p);
+    ema_surprisal_ = 0.70f * ema_surprisal_ + 0.30f * surp;
 }
 
 int32_t WavefrontSpeculator::project(
     llama_token next_tok,
     std::vector<llama_token> & out_draft,
-    int32_t limit
+    int32_t limit,
+    bool strict_only
 ) {
     out_draft.clear();
     if (!router_ || max_k_ <= 1) {
@@ -179,7 +230,10 @@ int32_t WavefrontSpeculator::project(
         return 0;
     }
     out_draft.resize(static_cast<size_t>(cap));
-    int32_t n = sweep_router_project(router_, next_tok, out_draft.data(), cap);
+    int32_t n = sweep_router_project_ex(router_, next_tok, out_draft.data(), cap, strict_only);
+    if (is_hybrid_ && on_gpu_ && strict_only && n < 2) {
+        n = 0;
+    }
     out_draft.resize(static_cast<size_t>(std::max<int32_t>(0, n)));
     return n;
 }

@@ -181,11 +181,27 @@ def is_recurrent_or_hybrid(meta: Dict[str, Any]) -> bool:
     )
 
 
+def get_mtp_layers(meta: Dict[str, Any]) -> int:
+    """Returns the number of Multi-Token Prediction (MTP / nextn) layers in GGUF metadata, or 0."""
+    arch = str(meta.get("general.architecture", "llama")).lower()
+    val = (
+        meta.get(f"{arch}.nextn_predict_layers")
+        or meta.get("nextn_predict_layers")
+        or meta.get(f"{arch}.mtp_layers")
+        or 0
+    )
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
 def get_model_summary(meta: Dict[str, Any], display_name: str = "") -> Dict[str, Any]:
     arch = str(meta.get("general.architecture", "llama")).lower()
     ctx_train = meta.get(f"{arch}.context_length") or meta.get("llama.context_length") or 4096
     n_layers = meta.get(f"{arch}.block_count") or 0
     n_experts = meta.get(f"{arch}.expert_count") or 0
+    mtp_layers = get_mtp_layers(meta)
     return {
         "name": display_name or meta.get("general.name") or "sweep-model",
         "architecture": arch,
@@ -196,6 +212,8 @@ def get_model_summary(meta: Dict[str, Any], display_name: str = "") -> Dict[str,
         "is_moe": int(n_experts) > 0,
         "n_experts": int(n_experts),
         "is_hybrid_recurrent": is_recurrent_or_hybrid(meta),
+        "mtp_layers": mtp_layers,
+        "has_mtp": mtp_layers > 0,
         "has_chat_template": bool(meta.get("tokenizer.chat_template")),
     }
 

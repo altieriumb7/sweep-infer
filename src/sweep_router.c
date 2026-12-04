@@ -56,6 +56,34 @@ static const char* const SR_CODE_IDIOMS[] = {
     " WHERE ",
 };
 
+static const char* const SR_PROSE_COLLOCATIONS[] = {
+    "on the other hand",
+    "in addition to",
+    "as a result of",
+    "for example, ",
+    "in particular, ",
+    "at the same time",
+    "it is important to",
+    "in order to ",
+    "due to the fact that",
+    "such as ",
+    "moreover, ",
+    "however, ",
+    "therefore, ",
+    "for instance, ",
+    "on the contrary, ",
+    "in contrast, ",
+    "as well as ",
+    "with respect to ",
+    "in terms of ",
+    "on the basis of ",
+    "from the perspective of ",
+    "the fact that ",
+    "there is no ",
+    "it should be noted that",
+    "takes into account ",
+};
+
 static const char* const SR_INDENT_PROBE_SPACE_PREFIX =
     "class _P:\n"
     "    def _m(self):\n"
@@ -654,6 +682,7 @@ typedef struct {
     int32_t           pending[SR_SYM_CONT_MAX + 2];
     int32_t           n_pending;
     sr_piece_cache_t* pc;
+    bool              entity_mode;
 } sr_symbol_trie_t;
 
 static void sr_sym_init(sr_symbol_trie_t* st, sr_piece_cache_t* pc) {
@@ -661,6 +690,7 @@ static void sr_sym_init(sr_symbol_trie_t* st, sr_piece_cache_t* pc) {
     st->count = 0;
     st->n_pending = 0;
     st->pc = pc;
+    st->entity_mode = false;
     st->slots = (sr_sym_slot_t*)calloc(st->cap, sizeof(sr_sym_slot_t));
 }
 
@@ -759,8 +789,53 @@ static void sr_sym_flush(sr_symbol_trie_t* st) {
     st->n_pending = 0;
 }
 
+static bool sr_is_entity_piece(const char* s) {
+    if (!s || !s[0]) return false;
+    const unsigned char* p = (const unsigned char*)s;
+    if (*p == ' ') p++;
+    if (!*p) return false;
+    while (*p) {
+        if (!(isalnum(*p) || *p == '-' || *p == '\'')) return false;
+        p++;
+    }
+    return true;
+}
+
+static bool sr_is_entity_connector(const char* t) {
+    return strcmp(t, "of") == 0 || strcmp(t, "the") == 0 ||
+           strcmp(t, "and") == 0 || strcmp(t, "for") == 0 || strcmp(t, "in") == 0;
+}
+
 static void sr_sym_observe(sr_symbol_trie_t* st, int32_t tok) {
     const char* s = sr_pcache_get(st->pc, tok);
+    if (st->entity_mode) {
+        if (!sr_is_entity_piece(s)) {
+            sr_sym_flush(st);
+            return;
+        }
+        const char* t = (s[0] == ' ') ? (s + 1) : s;
+        bool starts_upper = isupper((unsigned char)t[0]) != 0;
+        if (st->n_pending == 0) {
+            if (starts_upper) {
+                st->pending[0] = tok;
+                st->n_pending = 1;
+            }
+        } else if (s[0] == ' ') {
+            if ((starts_upper || sr_is_entity_connector(t)) && st->n_pending < SR_SYM_CONT_MAX + 2) {
+                st->pending[st->n_pending++] = tok;
+            } else {
+                sr_sym_flush(st);
+                if (starts_upper) {
+                    st->pending[0] = tok;
+                    st->n_pending = 1;
+                }
+            }
+        } else if (st->n_pending < SR_SYM_CONT_MAX + 2) {
+            st->pending[st->n_pending++] = tok;
+        }
+        return;
+    }
+
     if (sr_is_ident_piece(s)) {
         if (s[0] == ' ' || s[0] == '.') {
             sr_sym_flush(st);
@@ -983,6 +1058,7 @@ struct sweep_code_bank {
     int32_t            indent_before_space[5]; /* indices 1..4 -> spaces 4,8,12,16 */
     int32_t            indent_tokens[5];
     sr_trans_map_t     transitions;
+    sr_trans_map_t     prose_transitions;
 };
 
 static int32_t sr_indent_slot(int32_t logical_spaces) {
@@ -1187,6 +1263,7 @@ SWEEP_ROUTER_API sweep_code_bank_t* sweep_code_bank_create(
         bank->indent_tokens[i] = -1;
     }
     sr_tmap_init(&bank->transitions, 1024);
+    sr_tmap_init(&bank->prose_transitions, 512);
 
     if (tok_cb) {
         sr_piece_cache_t pc;
@@ -1198,6 +1275,12 @@ SWEEP_ROUTER_API sweep_code_bank_t* sweep_code_bank_create(
             tok_cb, user_data, &pc, NULL,
             true, 0.80, 0.92, true, 3, &bank->transitions
         );
+        sr_collect_transitions(
+            SR_PROSE_COLLOCATIONS,
+            sizeof(SR_PROSE_COLLOCATIONS) / sizeof(SR_PROSE_COLLOCATIONS[0]),
+            tok_cb, user_data, &pc, NULL,
+            false, 0.85, 0.90, true, 3, &bank->prose_transitions
+        );
         sr_pcache_free(&pc);
     }
     return bank;
@@ -1206,6 +1289,7 @@ SWEEP_ROUTER_API sweep_code_bank_t* sweep_code_bank_create(
 SWEEP_ROUTER_API void sweep_code_bank_free(sweep_code_bank_t* bank) {
     if (!bank) return;
     sr_tmap_free(&bank->transitions);
+    sr_tmap_free(&bank->prose_transitions);
     free(bank);
 }
 
@@ -1400,6 +1484,7 @@ struct sweep_router {
     sr_suffix_index_t        gen_index;
     sr_suffix_index_t        prompt_index;
     sr_symbol_trie_t         symbol_trie;
+    sr_symbol_trie_t         entity_trie;
     sr_trans_map_t           prompt_code_table;
     sr_code_state_t          code_state;
     int32_t*                 history;
@@ -1455,6 +1540,8 @@ SWEEP_ROUTER_API sweep_router_t* sweep_router_create(
     sr_suffix_init(&r->gen_index);
     sr_suffix_init(&r->prompt_index);
     sr_sym_init(&r->symbol_trie, &r->pc);
+    sr_sym_init(&r->entity_trie, &r->pc);
+    r->entity_trie.entity_mode = true;
     sr_tmap_init(&r->prompt_code_table, 512);
 
     r->cap_history = (n_prompt > 512) ? (n_prompt * 2) : 1024;
@@ -1464,6 +1551,9 @@ SWEEP_ROUTER_API sweep_router_t* sweep_router_create(
     for (int32_t i = 0; i < n_prompt; ++i) {
         sr_append_history(r, prompt_tokens[i]);
         sr_suffix_append(&r->prompt_index, prompt_tokens[i]);
+    }
+    if (n_prompt > 0 && prompt_tokens) {
+        sr_sym_seed(&r->entity_trie, prompt_tokens, n_prompt);
     }
 
     char* reconstructed = NULL;
@@ -1524,6 +1614,7 @@ SWEEP_ROUTER_API void sweep_router_free(sweep_router_t* router) {
     sr_suffix_free(&router->gen_index);
     sr_suffix_free(&router->prompt_index);
     sr_sym_free(&router->symbol_trie);
+    sr_sym_free(&router->entity_trie);
     sr_tmap_free(&router->prompt_code_table);
     sr_pcache_free(&router->pc);
     free(router->history);
@@ -1535,6 +1626,7 @@ SWEEP_ROUTER_API void sweep_router_observe(sweep_router_t* router, int32_t tok) 
     sr_suffix_append(&router->gen_index, tok);
     sr_append_history(router, tok);
     sr_sym_observe(&router->symbol_trie, tok);
+    sr_sym_observe(&router->entity_trie, tok);
     const char* piece = sr_pcache_get(&router->pc, tok);
     if (piece && piece[0]) sr_cstate_update(&router->code_state, piece);
 }
@@ -1557,11 +1649,12 @@ static void sr_push_sim_token(
     if (p && p[0]) sr_cstate_update(sim_state, p);
 }
 
-SWEEP_ROUTER_API int32_t sweep_router_project(
+SWEEP_ROUTER_API int32_t sweep_router_project_ex(
     sweep_router_t* router,
     int32_t         next_token,
     int32_t*        out_draft,
-    int32_t         max_draft
+    int32_t         max_draft,
+    bool            strict_only
 ) {
     if (!router || !out_draft || max_draft <= 0) return 0;
     if (max_draft > 32) max_draft = 32;
@@ -1656,22 +1749,23 @@ SWEEP_ROUTER_API int32_t sweep_router_project(
             }
         }
 
-        /* 6. Unique live compound-symbol completion */
-        if (sim_state.in_code) {
-            const sr_sym_slot_t* shit = sr_sym_query(&router->symbol_trie, sim, n_sim);
-            if (shit) {
-                bool added = false;
-                for (uint8_t i = 0; i < shit->clen && n_draft < allowed_max; ++i) {
-                    if (sr_check_eog(router, shit->cont[i])) break;
-                    sr_push_sim_token(router, out_draft, &n_draft, sim, &n_sim, full_sim, &n_full, &sim_state, shit->cont[i]);
-                    added = true;
-                }
-                if (added) continue;
+        if (strict_only) break;
+
+        /* 6. Unique live compound-symbol completion (code) or live entity trie (prose) */
+        const sr_symbol_trie_t* trie_src = sim_state.in_code ? &router->symbol_trie : &router->entity_trie;
+        const sr_sym_slot_t* shit = sr_sym_query(trie_src, sim, n_sim);
+        if (shit) {
+            bool added = false;
+            for (uint8_t i = 0; i < shit->clen && n_draft < allowed_max; ++i) {
+                if (sr_check_eog(router, shit->cont[i])) break;
+                sr_push_sim_token(router, out_draft, &n_draft, sim, &n_sim, full_sim, &n_full, &sim_state, shit->cont[i]);
+                added = true;
             }
+            if (added) continue;
         }
 
-        /* 7. Structural Skip-1 Template Matching in code mode */
-        if (sim_state.in_code && n_sim >= 4) {
+        /* 7. Structural Skip-1 Template Matching (code and prose) */
+        if (n_sim >= 4) {
             int32_t scand = sr_suffix_query_skip1(&router->gen_index, sim, n_sim, &router->pc);
             if (scand >= 0 && !sr_check_eog(router, scand)) {
                 sr_push_sim_token(router, out_draft, &n_draft, sim, &n_sim, full_sim, &n_full, &sim_state, scand);
@@ -1680,10 +1774,11 @@ SWEEP_ROUTER_API int32_t sweep_router_project(
             }
         }
 
-        /* 8. Pre-tokenized multi-language code idiom trie */
+        /* 8. Pre-tokenized multi-language code idiom / prose collocation trie */
         int32_t cap3 = (allowed_max < 3) ? allowed_max : 3;
-        if (sim_state.in_code && router->bank && n_draft < cap3) {
-            const sr_trans_slot_t* bhit = sr_tmap_query(&router->bank->transitions, sim, n_sim);
+        if (router->bank && n_draft < cap3) {
+            const sr_trans_map_t* tmap = sim_state.in_code ? &router->bank->transitions : &router->bank->prose_transitions;
+            const sr_trans_slot_t* bhit = sr_tmap_query(tmap, sim, n_sim);
             if (bhit) {
                 bool added = false;
                 for (uint8_t i = 0; i < bhit->clen && n_draft < cap3; ++i) {
@@ -1698,7 +1793,7 @@ SWEEP_ROUTER_API int32_t sweep_router_project(
         /* 9. Conservative order-1 fallback ONLY outside code mode */
         int32_t cap2 = (allowed_max < 2) ? allowed_max : 2;
         if (!sim_state.in_code && n_draft < cap2) {
-            int32_t o1 = sr_suffix_query_order1(&router->gen_index, sim[n_sim - 1], 3, 0.80);
+            int32_t o1 = sr_suffix_query_order1(&router->gen_index, sim[n_sim - 1], 2, 0.75);
             if (o1 >= 0 && !sr_check_eog(router, o1)) {
                 out_draft[n_draft++] = o1;
                 sim[n_sim++] = o1;
@@ -1714,4 +1809,13 @@ SWEEP_ROUTER_API int32_t sweep_router_project(
     if (sim != stack_sim) free(sim);
     if (full_sim != stack_full) free(full_sim);
     return n_draft;
+}
+
+SWEEP_ROUTER_API int32_t sweep_router_project(
+    sweep_router_t* router,
+    int32_t         next_token,
+    int32_t*        out_draft,
+    int32_t         max_draft
+) {
+    return sweep_router_project_ex(router, next_token, out_draft, max_draft, false);
 }

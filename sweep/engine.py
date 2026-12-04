@@ -20,6 +20,7 @@ from .models import (
     collect_eog_tokens,
     format_chat_messages,
     get_model_summary,
+    get_mtp_layers,
     get_stop_strings,
     is_recurrent_or_hybrid,
     read_gguf_metadata,
@@ -243,6 +244,8 @@ class SweepEngine:
         self.entropy_threshold = float(entropy_threshold)
         self.margin_threshold = float(margin_threshold)
         self.is_hybrid_recurrent = is_recurrent_or_hybrid(self.gguf_meta)
+        self.mtp_layers = get_mtp_layers(self.gguf_meta)
+        self.has_mtp = self.mtp_layers > 0
 
         self._lock = threading.Lock()
         self._last_stats: Dict[str, Any] = {}

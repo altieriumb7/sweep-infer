@@ -428,7 +428,7 @@ SWEEP_API int32_t sweep_generate(
     if (max_k < 1) max_k = 1;
     if (max_k > 8) max_k = 8;
 
-    int32_t req_rs_seq = (engine->is_hybrid_recurrent && max_k > 1 && engine->api.llama_n_rs_seq) ? (max_k > 8 ? max_k : 8) : 0;
+    int32_t req_rs_seq = (engine->is_hybrid_recurrent && max_k > 1 && engine->api.llama_n_rs_seq) ? (max_k > 4 ? max_k : 4) : 0;
     llama_params_buf_t cp = engine->api.llama_context_default_params();
     set_ctx_params(&cp, engine->config.n_ctx, engine->config.n_threads, req_rs_seq);
     llama_context_p ctx = engine->api.llama_init_from_model(engine->model, cp);
@@ -471,6 +471,10 @@ SWEEP_API int32_t sweep_generate(
     int32_t top_idx[8];
     float   top_prob[8];
     float   H_local = 10.0f, margin = 0.0f;
+    float   prev_H = 10.0f, ema_surprisal = 0.5f, ema_accept = 0.5f;
+    int32_t sweeps_done = 0;
+    bool    has_prev_H = false;
+    bool    hybrid_gpu = engine->is_hybrid_recurrent && (engine->config.n_gpu_layers > 0);
     float*  logits = engine->api.llama_get_logits(ctx);
     synaptic_topk_entropy_avx2(logits, engine->vocab_size, 5, top_idx, top_prob, &H_local, &margin);
 
@@ -491,23 +495,49 @@ SWEEP_API int32_t sweep_generate(
         if (is_eog_token(engine, next_tok)) break;
 
         int32_t draft_len = 0;
+        float delta_H = has_prev_H ? (H_local - prev_H) : 0.0f;
+        prev_H = H_local;
+        has_prev_H = true;
+
+        int32_t cur_k = max_k;
+        if (sweeps_done >= 2) {
+            if (hybrid_gpu) {
+                if (ema_accept < 0.15f) cur_k = 1;
+                else if (ema_accept < 0.35f) cur_k = (max_k < 2) ? max_k : 2;
+                else if (ema_accept < 0.55f) cur_k = (max_k < 4) ? max_k : 4;
+            } else {
+                if (ema_accept < 0.12f) cur_k = 1;
+                else if (ema_accept < 0.25f) cur_k = (max_k < 2) ? max_k : 2;
+                else if (ema_accept < 0.45f) cur_k = (max_k < 4) ? max_k : 4;
+                else if (ema_accept < 0.65f) cur_k = (max_k < 6) ? max_k : 6;
+            }
+        }
+        if (cur_k > 1 && ema_surprisal > 0.85f && delta_H > 0.20f) {
+            cur_k = (cur_k / 2 > 1) ? (cur_k / 2) : 1;
+        }
+
+        float base_mod_cap = hybrid_gpu ? 0.85f : ((engine->config.n_gpu_layers > 0) ? 1.00f : 1.35f);
+        bool hard_gate = (H_local < engine->config.entropy_threshold) && (margin >= engine->config.margin_threshold);
+        bool moderate_gate = (!hard_gate) && (H_local < base_mod_cap) && (delta_H <= 0.15f);
         bool gate_open = can_speculate &&
                          (router != NULL) &&
-                         (max_k > 1) &&
-                         (H_local < engine->config.entropy_threshold) &&
-                         (margin >= engine->config.margin_threshold) &&
+                         (cur_k > 1) &&
+                         (hard_gate || moderate_gate) &&
                          (generated + 2 <= max_new_tokens) &&
                          (curr_pos + 2 < engine->config.n_ctx);
 
         if (gate_open) {
             int32_t rem_gen = max_new_tokens - generated - 1;
             int32_t rem_ctx = engine->config.n_ctx - curr_pos - 1;
-            int32_t max_draft = max_k - 1;
+            int32_t max_draft = cur_k - 1;
             if (rem_gen < max_draft) max_draft = rem_gen;
             if (rem_ctx < max_draft) max_draft = rem_ctx;
             if (max_draft > 16) max_draft = 16;
             if (max_draft > 0) {
-                draft_len = sweep_router_project(router, next_tok, draft_buf, max_draft);
+                draft_len = sweep_router_project_ex(router, next_tok, draft_buf, max_draft, moderate_gate);
+                if (hybrid_gpu && moderate_gate && draft_len < 2) {
+                    draft_len = 0;
+                }
             }
         }
 
@@ -563,6 +593,14 @@ SWEEP_API int32_t sweep_generate(
                     }
                 }
                 next_tok = pred;
+                if (draft_len > 0) {
+                    sweeps_done++;
+                    float rate = (float)matched / (float)draft_len;
+                    ema_accept = 0.85f * ema_accept + 0.15f * rate;
+                }
+                float p_next = (top_prob[0] > 1e-6f) ? top_prob[0] : 1e-6f;
+                float surp = -log2f(p_next);
+                ema_surprisal = 0.70f * ema_surprisal + 0.30f * surp;
                 break;
             }
         }
